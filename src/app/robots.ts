@@ -4,7 +4,7 @@ import type { MetadataRoute } from "next";
  * Dynamic robots.txt.
  *
  * Indexing is OFF by default (early-access / quiet launch) so a rough
- * openbooks.space can't be crawled/indexed. Going public = set ALLOW_INDEXING=true
+ * opencook.fun can't be crawled/indexed. Going public = set ALLOW_INDEXING=true
  * (one env var, no code change — see LAUNCH_CHECKLIST Stage 4). Mirrors the
  * `robots` meta tag in layout.tsx; keep the two in sync.
  *
