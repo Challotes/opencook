@@ -2,6 +2,15 @@
 
 > Short summaries of each working session. AI agents: add an entry before ending any significant session.
 
+## 2026-12-15 — First fork pull (b0ase/openbook): 4 fixes imported with credit + fork-pull credit rules
+
+- **Category:** bug fixes (imported) + process / attribution. Done in a separate clone with dummy keys; three-agent planned, code-auditor reviewed (SHIP WITH FIXES → fixes applied).
+- **Imported from the fork (credit trailers on every commit — `Based-on: b0ase/openbook@<sha>` + `Co-authored-by` in numeric-id noreply form):** `robots.ts` is now `force-dynamic` so `ALLOW_INDEXING` works at runtime (was baked at build); `turbopackIgnore` on agent-prompt's `process.cwd()` read; denylist no longer splits regexes on commas (`content-filter.ts`, their `block-hashes.mjs` dropped — no upload feature here); `/api/health` strict balance read so a WhatsOnChain outage reports `balance_read_failed` (200), not a false `wallet_low` 503 (`wallet.ts` strict option, spending callers unchanged).
+- **Our fixes on top (separate commits):** a `#` comment containing a comma no longer becomes a live denylist rule (pre-existing bug — a word after a comma in a comment could block nearly every post); a `\` before a newline can't merge two lines into one regex; fork comments reworded to describe OpenCook's build (nixpacks per `railway.toml`).
+- **Process:** DECISIONS "Fork pulls" (any fork may pull from any other without asking, credited by trailers — the PR-opener rule doesn't apply to fork pulls); CONTRIBUTING "Pulling code from other forks"; `.github/PULL_REQUEST_TEMPLATE.md` (provenance question); `.git-blame-ignore-revs` (Biome format pass 3d74ef8); `scripts/attribution-audit.sh` (flags code matching another fork with no credit — whole commit / per-file / identical file / line overlap; tested incl. negative cases). Also committed the 2026-12-13 "signed payout addresses — not adopted" DECISIONS line.
+- **Verified:** unit 207/207, integration 43/43, build OK, audit FLAG 0; manual: robots flips with env at runtime, `/\d{2,4}/` blocks, comma lists unchanged.
+- **Deferred:** health should alarm after a sustained (~5 min) WoC outage (today a long outage hides a real low balance); 2 pre-existing Biome line-width errors (`seed-if-empty.mjs`, `layout.tsx`); remaining fork batches C (durable spent set, hand rewrite, needs DB backup), D (PBKDF2 read-both release, then write release), E (Next bump + `npm ci`); contribution-standard template repo after these.
+
 ## 2026-11-21 — Outside contributions: accept-and-credit process set up (three-agent reviewed)
 
 - **Category:** process / governance / repo security. No app code changed.
