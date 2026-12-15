@@ -100,3 +100,73 @@ describe("commas inside a pattern", () => {
     expect(parsed.map((p) => p.kind)).toEqual(["regex", "substring"]);
   });
 });
+
+/**
+ * `#` comments run to the end of the line.
+ *
+ * ⚠ THE REGRESSION THIS PINS. Once commas became separators inside a line, a
+ * comment like `# note, a` was split at the comma: `# note` was dropped as a
+ * comment, but ` a` became a LIVE substring rule — and "a" matches almost every
+ * post. A comment must never be able to block content.
+ */
+describe("comments containing commas", () => {
+  it("drops the whole comment line, commas included", () => {
+    expect(parseDenylist("# x, a\nfoo")).toEqual([{ kind: "substring", text: "foo" }]);
+  });
+
+  it("a comment line with commas blocks nothing", () => {
+    const raw = "# note, a, the, e";
+    expect(parseDenylist(raw)).toEqual([]);
+    expect(screenContent("have a nice day", raw).ok).toBe(true);
+    expect(screenContent("have a nice day", "# note, a\nfoo").ok).toBe(true);
+  });
+
+  it("handles an indented comment and CRLF line endings", () => {
+    expect(parseDenylist("  # x, y\r\nfoo, bar\r\n")).toEqual([
+      { kind: "substring", text: "foo" },
+      { kind: "substring", text: "bar" },
+    ]);
+  });
+
+  it("leaves comma lists, quantifier regexes and mixed lists unchanged", () => {
+    expect(parseDenylist("x1,x2,x3").map((p) => p.kind)).toEqual(["substring", "substring", "substring"]);
+    expect(parseDenylist("/\\d{2,4}-scam/").map((p) => p.kind)).toEqual(["regex"]);
+    const raw = "# a, b\n/a{1,2}/,plain text,/b{3,4}/";
+    expect(parseDenylist(raw).map((p) => p.kind)).toEqual(["regex", "substring", "regex"]);
+    expect(screenContent("PLAIN TEXT", raw).ok).toBe(false);
+    expect(screenContent("nothing to see", raw).ok).toBe(true);
+  });
+});
+
+/**
+ * A backslash before a newline.
+ *
+ * ⚠ THE REGRESSION THIS PINS. The regex probe skipped `\\` plus the next
+ * character unconditionally, so `/foo\` at the end of one line jumped over the
+ * newline and closed on `bar/` on the next — two lines silently became ONE regex
+ * (`foo\<newline>bar`) that matches neither intended pattern.
+ */
+describe("backslash before a newline", () => {
+  it("does not merge two lines into one regex", () => {
+    const parsed = parseDenylist("/foo\\\nbar/");
+    // Each line stands alone; neither is a complete /…/ regex, so both are kept
+    // as substring rules (nothing silently disappears).
+    expect(parsed).toEqual([
+      { kind: "substring", text: "/foo\\" },
+      { kind: "substring", text: "bar/" },
+    ]);
+  });
+
+  it("also holds with CRLF line endings", () => {
+    const parsed = parseDenylist("/foo\\\r\nbar/");
+    expect(parsed).toEqual([
+      { kind: "substring", text: "/foo\\" },
+      { kind: "substring", text: "bar/" },
+    ]);
+  });
+
+  it("still lets the next line be a regex of its own", () => {
+    const parsed = parseDenylist("/foo\\\n/bar/");
+    expect(parsed.map((p) => p.kind)).toEqual(["substring", "regex"]);
+  });
+});

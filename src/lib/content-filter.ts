@@ -20,7 +20,8 @@
  * and lets the operator tune it without a code redeploy). Format: one pattern per line
  * (commas also separate); a line wrapped in /slashes/ is a case-insensitive regex,
  * anything else is a case-insensitive substring. Blank lines and lines starting with
- * `#` are ignored.
+ * `#` are ignored (a `#` comment runs to the end of its line, commas included).
+ * Escape any `/` inside a regex pattern (`\/`), otherwise it ends the regex early.
  *
  * PERMISSIVE WHEN UNCONFIGURED (returns ok) — over-blocking legal speech is against the
  * ethos, and a text filter can't be comprehensive anyway. Configuring CONTENT_DENYLIST
@@ -70,10 +71,21 @@ export function splitPatterns(raw: string): string[] {
     // Leading slash (after any indent) — try to read a whole regex.
     let probe = i;
     while (probe < raw.length && (raw[probe] === " " || raw[probe] === "\t")) probe++;
+
+    // A `#` comment runs to the END OF THE LINE, commas included, and is dropped.
+    // Splitting it on commas would turn `# note, a` into a live substring rule "a".
+    if (raw[probe] === "#") {
+      while (i < raw.length && raw[i] !== "\n") i++;
+      continue;
+    }
+
     if (raw[probe] === "/") {
       let j = probe + 1;
       while (j < raw.length) {
         if (raw[j] === "\\") {
+          // A backslash never escapes a line break — that would merge two lines
+          // into one regex.
+          if (raw[j + 1] === "\n" || raw[j + 1] === "\r") break;
           j += 2; // an escaped character, including \/ — never closes the regex
           continue;
         }
