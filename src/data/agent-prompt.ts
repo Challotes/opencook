@@ -56,9 +56,11 @@ const MD_ROUTES: Array<{ pattern: RegExp; files: string[] }> = [
  * public folder — which bloats the image and eventually trips size limits.
  *
  * It is safe because the deployment does not rely on tracing to deliver these
- * files: the Dockerfile does `COPY . .`, so the repo (and therefore CLAUDE.md
- * and the other context MDs) is present at `/app` and `process.cwd()` resolves to
- * it at runtime. If the Dockerfile ever stops copying the repo wholesale, this
+ * files: the app runs from the repo root (Railway's nixpacks build per
+ * railway.toml, or the repo's Dockerfile), so CLAUDE.md and the other context
+ * MDs are present and `process.cwd()` resolves to them at runtime. If a deploy
+ * ever runs from a directory without the repo's MD files (e.g. a trimmed
+ * standalone output), this
  * read starts silently returning "" and the agent loses its context WITHOUT an
  * error — `loadMd` swallows the failure by design. Check here first if the agent
  * ever starts answering as if it has never seen the project.

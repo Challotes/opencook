@@ -23,23 +23,23 @@ import type { MetadataRoute } from "next";
  *
  * `robots.ts` is a Route Handler that Next CACHES BY DEFAULT, so without this
  * the file is generated once during `next build` and served forever after.
- * That build runs inside the Dockerfile (`RUN npm run build`), where Railway's
- * service variables do not exist — so `process.env.ALLOW_INDEXING` is
- * undefined there no matter what the dashboard says, and the baked answer is
+ * That build runs before Railway's runtime service variables are applied
+ * (true whichever builder is used — OpenCook's railway.toml uses nixpacks; a
+ * Dockerfile also exists), so `process.env.ALLOW_INDEXING` can be undefined at
+ * build time no matter what the dashboard says, and the baked answer is then
  * always `Disallow: /`.
  *
- * This cost a full cycle to find. Setting the variable did nothing; a
- * `railway redeploy` did nothing (it reuses the built image); and a fresh
- * build from a push did nothing either, because the variable still was not in
- * the Docker build environment. Meanwhile the `robots` META TAG in layout.tsx
- * flipped correctly on its own, because the page is ISR and re-renders at
- * RUNTIME where the variable does exist — so one half of a single switch
- * worked and the other half silently did not.
+ * Found on the openbook fork, where it cost a full cycle: setting the variable
+ * did nothing, a redeploy reused the built output, and a fresh build still did
+ * not see it. Meanwhile the `robots` META TAG in layout.tsx flipped correctly on
+ * its own, because the page is ISR and re-renders at RUNTIME where the variable
+ * does exist — so one half of a single switch worked and the other half
+ * silently did not.
  *
  * Forcing request-time evaluation makes both halves read the same environment
- * at the same moment. The alternative — an `ARG`/`ENV` pair in the Dockerfile —
- * would work too, but it leaves a config switch whose behaviour depends on the
- * host passing build args, which is precisely the trap this comment exists to
+ * at the same moment. Passing the variable into the build instead would work
+ * too, but it leaves a config switch whose behaviour depends on the host's
+ * build setup, which is precisely the trap this comment exists to
  * describe. robots.txt is fetched rarely; rendering it per request costs
  * nothing worth measuring.
  */
