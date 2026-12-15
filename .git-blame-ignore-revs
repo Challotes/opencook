@@ -1,0 +1,8 @@
+# Commits that only reformatted code (no behaviour change).
+# `git blame` skips these so lines show who wrote them, not who ran the formatter.
+# Use it with:  git config blame.ignoreRevsFile .git-blame-ignore-revs
+# GitHub's blame view reads this file automatically.
+# Add a commit here only if it changed whitespace/layout and nothing else.
+
+# 2026-04-10: Apply Biome auto-formatting across entire codebase
+3d74ef863f64770bda3a315e4311319155832118
