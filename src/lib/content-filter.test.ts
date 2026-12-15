@@ -129,7 +129,11 @@ describe("comments containing commas", () => {
   });
 
   it("leaves comma lists, quantifier regexes and mixed lists unchanged", () => {
-    expect(parseDenylist("x1,x2,x3").map((p) => p.kind)).toEqual(["substring", "substring", "substring"]);
+    expect(parseDenylist("x1,x2,x3").map((p) => p.kind)).toEqual([
+      "substring",
+      "substring",
+      "substring",
+    ]);
     expect(parseDenylist("/\\d{2,4}-scam/").map((p) => p.kind)).toEqual(["regex"]);
     const raw = "# a, b\n/a{1,2}/,plain text,/b{3,4}/";
     expect(parseDenylist(raw).map((p) => p.kind)).toEqual(["regex", "substring", "regex"]);
