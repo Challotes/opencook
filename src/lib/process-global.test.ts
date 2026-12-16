@@ -23,16 +23,6 @@ describe("process-wide server state survives a second module copy", () => {
     expect(a.hasDailyBudget(limit)).toBe(false); // the other copy's spend counts
   });
 
-  it("retap guard: marked in one copy, cleared from the other", async () => {
-    const a = await import("./boost-retap-guard");
-    a.markBoostConfirming("1Booster", 7);
-    vi.resetModules();
-    const b = await import("./boost-retap-guard");
-    expect(b.isBoostConfirming("1Booster", 7)).toBe(true);
-    b.clearBoostConfirming("1Booster", 7);
-    expect(a.isBoostConfirming("1Booster", 7)).toBe(false);
-  });
-
   it("wallet mutex: one copy's holder blocks the other copy", async () => {
     const a = await import("@/services/bsv/wallet");
     vi.resetModules();

@@ -1,7 +1,6 @@
 "use server";
 
 import { headers } from "next/headers";
-import { isBoostConfirming, markBoostConfirming } from "@/lib/boost-retap-guard";
 import { type BootAuth, verifyBootAuth } from "@/lib/boot-auth";
 import { screenContent } from "@/lib/content-filter";
 import { contentId } from "@/lib/content-id";
@@ -316,7 +315,7 @@ export interface BootPostResult {
   // this as "submitted" and NOT offer a retry. No `error` is set. `txid` names
   // the ledger payment when known.
   indeterminate?: boolean;
-  // With `indeterminate`: this was a RETAP answered by the retap guard — no new
+  // With `indeterminate`: this was a RETAP answered from the send ledger — no new
   // boost was started and no grant was consumed, so the client must not count
   // another free boost as used.
   alreadyConfirming?: boolean;
@@ -391,15 +390,15 @@ export async function bootPost(
   // signed but not settled (pending / held / live-awaiting-record in the server
   // send ledger). Answer the retap with the same "confirming" result: no grant,
   // no per-IP free-boost slot, no daily budget, no wallet. The durable ledger
-  // check survives restarts; the in-memory retap guard is a same-process backup
-  // (cleared by the resolver once the ledger settles the boost). executeBoot
+  // check survives restarts (it replaced the old in-memory retap guard, removed
+  // 2026-12-16 as redundant). executeBoot
   // repeats the ledger check INSIDE the insert transaction (H3), so two
   // concurrent requests can't both start a payment. Applies ONLY when this boost
   // would otherwise be server-funded: a user whose grants are exhausted is never
   // blocked from PAYING. Keyed on the VERIFIED address.
   if (grantAllowsFree) {
     const inflight = serverLedgerFor(db).unresolvedFreeBoot(postId, booster);
-    if (inflight || isBoostConfirming(booster, postId)) {
+    if (inflight) {
       void ambientTick();
       const processingMs = Math.round((performance.now() - start) * 100) / 100;
       return {
@@ -455,7 +454,7 @@ export async function bootPost(
       void ambientTick();
       if (result.alreadyConfirming) {
         // A concurrent request owns this boost (H3): nothing was spent by THIS
-        // call — no daily-budget charge, no new guard entry.
+        // call — no daily-budget charge.
         return {
           processingMs,
           indeterminate: true,
@@ -467,7 +466,6 @@ export async function bootPost(
       // A signed server payment exists -> count it against the daily ceiling
       // once, here (resends never count).
       recordDailySpend(FREE_BOOT_COST_SATS);
-      markBoostConfirming(booster, postId);
       return { processingMs, indeterminate: true, isFree: true, txid: result.txid };
     }
     // Not free after all (grant exhausted concurrently, kill-switch, server

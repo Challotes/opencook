@@ -57,7 +57,6 @@ vi.mock("next/headers", () => ({
 // ── Imports after mocks ──────────────────────────────────────────────────────
 
 import { headers } from "next/headers";
-import { __resetRetapGuardForTests } from "@/lib/boost-retap-guard";
 import { __resetBootAuthForTests } from "@/lib/boot-auth";
 import { freeBootMessage } from "@/lib/boot-message";
 import { db } from "@/lib/db";
@@ -510,117 +509,6 @@ describe("bootPost — booster signature (H5)", () => {
   });
 });
 
-describe("bootPost — retap guard after an indeterminate free boost", () => {
-  beforeEach(() => {
-    truncateTables();
-    vi.clearAllMocks();
-    vi.mocked(isServerSpendDisabled).mockReturnValue(false);
-    __resetBootAuthForTests();
-    __resetRetapGuardForTests();
-  });
-
-  function insertPost(): number {
-    const pk = PrivateKey.fromRandom().toPublicKey().toString();
-    const r = db
-      .prepare("INSERT INTO posts (content, author_name, signature, pubkey) VALUES (?,?,?,?)")
-      .run("bootable", "anon_rt00", "fakesig", pk);
-    return r.lastInsertRowid as number;
-  }
-
-  /** executeBoot mock that consumes a grant (as the real one does) and returns indeterminate. */
-  function indeterminateConsumingGrant() {
-    vi.mocked(executeBoot).mockImplementation(async (_db, _postId, booter) => {
-      db.prepare(
-        `INSERT INTO boot_grants (pubkey, free_boots_used, total_boots) VALUES (?, 1, 1)
-         ON CONFLICT(pubkey) DO UPDATE SET free_boots_used = free_boots_used + 1`
-      ).run(booter);
-      return {
-        success: false,
-        indeterminate: true,
-        isFree: true,
-        price: 1000,
-        recipients: 0,
-        error: "Boost submitted but not yet confirmed",
-      };
-    });
-  }
-
-  function grantsUsed(): number {
-    const row = db
-      .prepare("SELECT free_boots_used FROM boot_grants WHERE pubkey = ?")
-      .get(BOOSTER_ADDR) as { free_boots_used: number } | undefined;
-    return row?.free_boots_used ?? 0;
-  }
-
-  it("retap → same confirming result; no grant, no budget, no wallet", async () => {
-    const postId = insertPost();
-    indeterminateConsumingGrant();
-    const first = await signedBootPost(postId, "anon_rt01");
-    expect(first.indeterminate).toBe(true);
-    expect(first.alreadyConfirming).toBeUndefined();
-    expect(grantsUsed()).toBe(1);
-
-    const spentBefore = dailySpendStatus().spentSats;
-    vi.mocked(executeBoot).mockClear();
-    const retap = await signedBootPost(postId, "anon_rt01");
-    expect(retap.indeterminate).toBe(true);
-    expect(retap.isFree).toBe(true);
-    expect(retap.alreadyConfirming).toBe(true);
-    expect(retap.error).toBeUndefined();
-    expect(grantsUsed()).toBe(1);
-    expect(executeBoot).not.toHaveBeenCalled();
-    expect(sendPayment).not.toHaveBeenCalled();
-    expect(dailySpendStatus().spentSats).toBe(spentBefore);
-  });
-
-  it("a different post by the same booster is unaffected", async () => {
-    const postA = insertPost();
-    const postB = insertPost();
-    indeterminateConsumingGrant();
-    await signedBootPost(postA, "anon_rt02");
-    vi.mocked(executeBoot).mockClear();
-    const r = await signedBootPost(postB, "anon_rt02");
-    expect(r.alreadyConfirming).toBeUndefined();
-    expect(executeBoot).toHaveBeenCalledTimes(1);
-    expect(grantsUsed()).toBe(2);
-  });
-
-  it("after the 60-minute TTL → a normal boost again", async () => {
-    const postId = insertPost();
-    indeterminateConsumingGrant();
-    vi.useFakeTimers({ toFake: ["Date"] });
-    try {
-      vi.setSystemTime(new Date("2026-12-16T10:00:00Z"));
-      tsCounter = Date.now(); // sign with the faked clock
-      expect((await signedBootPost(postId, "anon_rt03")).indeterminate).toBe(true);
-      expect(grantsUsed()).toBe(1);
-      vi.setSystemTime(new Date("2026-12-16T11:00:01Z"));
-      vi.mocked(executeBoot).mockClear();
-      tsCounter = Date.now();
-      const r = await signedBootPost(postId, "anon_rt03");
-      expect(r.alreadyConfirming).toBeUndefined();
-      expect(executeBoot).toHaveBeenCalledTimes(1);
-      expect(grantsUsed()).toBe(2);
-    } finally {
-      vi.useRealTimers();
-      tsCounter = Date.now();
-    }
-  });
-
-  it("grants exhausted → the retap goes to the PAID path, never blocked", async () => {
-    const postId = insertPost();
-    indeterminateConsumingGrant();
-    await signedBootPost(postId, "anon_rt04");
-    // Exhaust the remaining free grants.
-    db.prepare("UPDATE boot_grants SET free_boots_used = 1000 WHERE pubkey = ?").run(BOOSTER_ADDR);
-    vi.mocked(executeBoot).mockClear();
-    const r = await signedBootPost(postId, "anon_rt04");
-    expect(r.requiresPayment).toBe(true);
-    expect(r.alreadyConfirming).toBeUndefined();
-    expect(executeBoot).not.toHaveBeenCalled();
-  });
-});
-
 describe("bootPost — per-IP throttle before signature verification", () => {
   const defaultHeaders = new Map([
     ["x-forwarded-for", "10.0.0.1"],
@@ -632,7 +520,6 @@ describe("bootPost — per-IP throttle before signature verification", () => {
     vi.clearAllMocks();
     vi.mocked(isServerSpendDisabled).mockReturnValue(false);
     __resetBootAuthForTests();
-    __resetRetapGuardForTests();
   });
 
   function insertPost(): number {
@@ -699,7 +586,6 @@ describe("bootPost — durable in-flight check (server send ledger, Batch C)", (
     vi.clearAllMocks();
     vi.mocked(isServerSpendDisabled).mockReturnValue(false);
     __resetBootAuthForTests();
-    __resetRetapGuardForTests(); // the in-memory guard is empty — only the ledger knows
   });
 
   function insertPost(): number {
@@ -767,5 +653,33 @@ describe("bootPost — durable in-flight check (server send ledger, Batch C)", (
     const r = await signedBootPost(postId, "anon_lg03");
     expect(r).toMatchObject({ indeterminate: true, alreadyConfirming: true, txid: "r".repeat(64) });
     expect(dailySpendStatus().spentSats).toBe(spentBefore);
+  });
+
+  it("only THIS post is blocked: the same booster can boost a different post", async () => {
+    const postA = insertPost();
+    const postB = insertPost();
+    ledgerEntry(postA, "held");
+    vi.mocked(executeBoot).mockResolvedValue({
+      success: true,
+      isFree: true,
+      txid: "b".repeat(64),
+      price: 1000,
+      recipients: 1,
+    });
+    expect((await signedBootPost(postB, "anon_lg04")).success).toBe(true);
+    expect(executeBoot).toHaveBeenCalledTimes(1);
+  });
+
+  it("grants exhausted → the retap goes to the PAID path, never blocked", async () => {
+    const postId = insertPost();
+    ledgerEntry(postId, "held");
+    db.prepare(
+      `INSERT INTO boot_grants (pubkey, free_boots_used, total_boots) VALUES (?, 1000, 1000)
+       ON CONFLICT(pubkey) DO UPDATE SET free_boots_used = 1000`
+    ).run(BOOSTER_ADDR);
+    const r = await signedBootPost(postId, "anon_lg05");
+    expect(r.requiresPayment).toBe(true);
+    expect(r.alreadyConfirming).toBeUndefined();
+    expect(executeBoot).not.toHaveBeenCalled();
   });
 });
