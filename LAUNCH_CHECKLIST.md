@@ -141,6 +141,38 @@ Goal: prove the deploy MECHANICS with no real domain, no funded key, a junk DB. 
 - [ ] `wallet.ts` invalid-WIF handler: log `e.message` only (avoid echoing key material on misconfig).
 - [ ] Reconcile SECURITY_AUDIT.md (H3 effectively resolved). Tracked debt: PBKDF2 100k→600k, CSP nonce, authenticated financial reads.
 
+## Server send ledger (Batch C) — deploy steps + operator runbook
+
+> Branch `feat/server-send-ledger`. The server wallet (free boosts + post logging) now writes every signed payment to the `server_sends` table BEFORE broadcasting it and re-sends the SAME tx until it lands. DECISIONS "Server wallet adopts the send ledger (Batch C)".
+
+**Before the push**
+- [ ] Railway volume backup (the table is additive, but back up anyway).
+- [ ] On a block explorer, the server address shows **no unconfirmed transactions** (the new code spends only confirmed coins plus its own ledger change, so an unconfirmed tip from the OLD process would sit unused for ~1 block).
+- [ ] The server address holds **at least 3 (ideally 5) separate confirmed coins** — send the top-up as several outputs. While the newest tx is held, the coin it spends is reserved; spare coins keep free boosts and posts flowing (otherwise free boosts route to paid and posts queue until it clears).
+
+**After the deploy**
+- [ ] `/api/health` has a `sends` block, all zeros; `ok` unchanged; `wallet.spendableSats` is present.
+- [ ] Post one message → chain icon appears; the explorer shows ONE record (with `cid` + `ts`).
+- [ ] Post three messages within ~10 s → all three anchor within a couple of minutes, exactly one record each.
+- [ ] Free boost from a fresh identity → Bootboard updates, free boosts remaining drops by exactly 1.
+- [ ] Two free boosts back to back; if one shows "Boost sent — confirming…" it appears without another tap, and tapping again shows the same notice without lowering the remaining count.
+- [ ] Paid boost, then immediately post → the server's post tx does NOT spend the just-received platform share (foreign coins wait one confirmation — this includes a free boost's own platform share).
+- [ ] Restart the service, then post → it anchors straight away (the 0-conf chain continues from the ledger).
+- [ ] 15 min later: `sends.stuck` is false, `held` is 0, and the logs have no `[OpenCook ALERT]` lines.
+
+**Runbook**
+- **First deploy of Batch C** — deploy at a quiet time. Nothing in the OLD process's memory is carried over: a free boost it left indeterminate is never recorded or re-sent, and its in-memory retap guard is gone, so a retap of such a boost could boost a second time (the same exposure as any restart on master). Funds sitting in the old process's 0-conf change are not spendable by the new code until they confirm (≈ one block): free boosts route to paid and post anchoring pauses until the next block. A post that was mid-log during the switch may get a duplicate anchor (readers dedupe by `cid`).
+- **Critical send alarms (503, page the operator):** `sends_unrecorded` — a server payment went live but could not be recorded (contributors were paid; no Bootboard/payout rows) — look for `[OpenCook ALERT]` / `could not record` in the logs; `sends_released_free` — a free boost was not confirmed live within 24h and was released (the booster lost it; no grant refund); `sends_stuck_long` — something has been unresolved > 2h (check ARC / the wedge below). Only FREE BOOSTS page for unrecorded/released; post logs are counted (informational) but not critical — the sweep re-anchors them.
+- **How to clear an alarm.** While `/api/health` is 503, UptimeRobot sends no further emails — so a later, different problem (e.g. `wallet_low`) would go unnoticed. Once you have looked at a `sends_unrecorded` / `sends_released_free` alarm (the txid is in the `[OpenCook ALERT]` log line; reconcile by hand if needed), acknowledge it: `DATABASE_PATH=/data/local.db node scripts/release-send.mjs --ack <txid>` (dry run) then `... --ack <txid> --apply`. The critical issue clears; the informational counts keep it for 24h. A release done with the tool is acknowledged automatically (you don't page yourself). `sends_stuck_long` cannot be acked — it clears when the entry resolves or is released.
+- **`sends_stuck` (non-critical health issue).** A server payment has been unresolved > 15 min, or live but unrecorded > 5 min. Usually clears itself (the orphan parent confirms, the next block arrives). Check the logs for `OpenCook wallet` / `OpenCook resolver` lines.
+- **Long 0-conf chains** (a burst of posts, e.g. launch-day seeding): ARC may answer "too long mempool chain"; that classifies as indeterminate, so the payment is held and re-sent until the next block mines the chain. It clears itself — no action. Several funding coins keep the chains short.
+- **The wedge.** The 24h release only fires after a real network answer. If ARC answers a stuck tx with something that is not an answer (a generic 4xx / an outage) forever, its coin stays reserved. To fix by hand, from a shell on the service:
+  1. `DATABASE_PATH=/data/local.db node scripts/release-send.mjs` — lists unresolved server payments (dry run, read-only).
+  2. Look each stuck txid up on a block explorer. **If it is in a block or the mempool, do NOT release it** (it will resolve; if ARC itself is broken, that is a broadcaster problem).
+  3. Only if the explorer has never seen it: `DATABASE_PATH=/data/local.db node scripts/release-send.mjs --txid <txid> --release`. The tool refuses live/confirmed entries. A released free boost is never recorded (no grant refund); a released post log is re-anchored by the sweep with a new tx.
+- **Kill-switch** (`BSV_WALLET_SPEND_DISABLED=true`) also pauses re-sends of already-signed payments; live ones are still recorded; nothing expires while it is on.
+- **Rollback** to the previous build is safe (old code ignores the table). Never drop `server_sends`; on roll-forward the resolver resumes.
+
 ## Before the next push / the token drop (Collectibles + airdrop)
 
 > The site is already live (quiet launch). These are pre-next-push / pre-token-drop verifications for the Collectibles + airdrop work, NOT launch blockers.

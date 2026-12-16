@@ -1,12 +1,28 @@
 /**
- * On-chain post logging via OP_RETURN.
- * Each post gets an OP_FALSE OP_RETURN transaction with its data.
+ * On-chain post logging via OP_RETURN — ONE tx per post (Batch C, decision 1).
+ *
+ * The record (with its `ts`) is built once and sent through the server send
+ * ledger: a held / timed-out / unknown send is re-sent byte-identically by the
+ * server resolver, never rebuilt. A post gets a second tx only after its first
+ * is definitively rejected, lost its coin to a foreign tx, or was released at
+ * the 24h bound (the anchor sweep then builds a new one). Readers already
+ * de-duplicate by `cid`, which is independent of `ts`.
+ *
+ *   sweep    owns posts that have NO payment yet;
+ *   resolver owns payments that have not settled yet.
  */
 
 import type { LockingScript } from "@bsv/sdk";
 import { OP, Script } from "@bsv/sdk";
+import type BetterSqlite3 from "better-sqlite3";
+import { db as defaultDb } from "@/lib/db";
 import { onchainRecord } from "@/lib/onchain-record";
-import { type BroadcastResult, buildAndBroadcast } from "./wallet";
+import { postLogCostSats, recordDailySpend } from "@/lib/server-spend-budget";
+import { isUnresolved } from "./send-ledger";
+import { serverLedgerFor } from "./server-ledger";
+import { type SendPaymentResult, sendPayment } from "./wallet";
+
+type DB = BetterSqlite3.Database;
 
 interface PostData {
   content: string;
@@ -17,14 +33,19 @@ interface PostData {
 }
 
 /**
- * Log a post on-chain via OP_RETURN.
- * Returns txid on success, null on failure.
- * Retries once after 1 second only on a pre-broadcast failure (UTXO contention /
- * build error); anything after a broadcast attempt is left to the anchor sweep.
- * Failures are non-fatal — the post still exists in SQLite.
+ * Log a post on-chain. Never throws. Returns the send result:
+ *   live      → `posts.tx_id` is set now (recordPostLog);
+ *   pending   → the ledger owns the payment; the resolver records it later;
+ *   rejected / not_sent → `tx_id` stays NULL for the anchor sweep.
+ * The day's spend is counted ONCE, when a signed payment exists (live or
+ * pending) — re-sends never count again (decision 7).
  */
-export async function logPostOnChain(postData: PostData): Promise<string | null> {
-  const attempt = async (): Promise<BroadcastResult> => {
+export async function logPostOnChain(
+  postId: number,
+  postData: PostData,
+  db: DB = defaultDb
+): Promise<SendPaymentResult> {
+  try {
     const payload = onchainRecord("post", {
       content: postData.content,
       author: postData.author,
@@ -33,43 +54,69 @@ export async function logPostOnChain(postData: PostData): Promise<string | null>
       cid: postData.cid,
     });
 
-    // Build OP_FALSE OP_RETURN script (BSV standard — provably unspendable)
+    // OP_FALSE OP_RETURN (BSV standard — provably unspendable)
     const opReturnScript = new Script();
     opReturnScript.writeOpCode(OP.OP_FALSE);
     opReturnScript.writeOpCode(OP.OP_RETURN);
     opReturnScript.writeBin(Array.from(new TextEncoder().encode(payload)));
 
-    return buildAndBroadcast([
-      {
-        lockingScript: opReturnScript as LockingScript,
-        satoshis: 0,
+    const ledger = serverLedgerFor(db);
+    const result = await sendPayment({
+      outputs: [{ lockingScript: opReturnScript as LockingScript, satoshis: 0 }],
+      kind: "post_log",
+      postId,
+      ledger,
+      // Inside the ledger-insert transaction: the post still needs a payment
+      // (not anchored, no unresolved post_log) — so the inline attempt and the
+      // sweep can never both create one for the same post.
+      commit: () => {
+        const row = db.prepare("SELECT tx_id FROM posts WHERE id = ?").get(postId) as
+          | { tx_id: string | null }
+          | undefined;
+        if (!row) return { ok: false, reason: "post_missing" };
+        if (row.tx_id) return { ok: false, reason: "already_anchored" };
+        const open = ledger.core
+          .all()
+          .find((e) => e.kind === "post_log" && e.postId === postId && isUnresolved(e));
+        if (open) return { ok: false, reason: "inflight", txid: open.txid };
+        return { ok: true };
       },
-    ]);
-  };
+    });
 
-  try {
-    const result = await attempt();
-    if (result.status === "success") return result.txid;
-
-    // Only a failure BEFORE anything was broadcast (UTXO race / build error) is
-    // retried inline. Every post-broadcast outcome that is not live — timeout,
-    // held (orphan) / indeterminate / conflict (`broadcast_unresolved`) and a
-    // definitive rejection — returns null: the post stays tx_id=NULL and the
-    // durable anchor sweep (anchor-sweep.ts) re-attempts it later (90s min-age,
-    // backoff). Posts may safely re-broadcast later (unlike boots) — a post-log has
-    // no payee, so a rare duplicate is one wasted ~66-sat OP_RETURN, not a
-    // double-pay. See DECISIONS.md "Durable post-retry: timeout => re-sweep" (Batch C
-    // replaces this with one-tx-per-post). spend_disabled likewise stays NULL and is
-    // re-swept once spending is re-enabled.
-    if (result.status !== "insufficient_funds" && result.status !== "build_failed") return null;
-
-    // Pre-broadcast failure — wait 1s and retry once with fresh UTXO state.
-    // The mutex ensures the retry waits for any in-flight transaction to finish.
-    await new Promise((resolve) => setTimeout(resolve, 1000));
-    const retry = await attempt();
-    return retry.status === "success" ? retry.txid : null;
+    if (result.status === "live" || result.status === "pending") {
+      recordDailySpend(postLogCostSats(postData.content));
+    }
+    if (result.status === "live") {
+      try {
+        recordPostLog(db, result.txid);
+      } catch (e) {
+        console.error(`OpenCook: post ${postId} anchored (${result.txid}) but not recorded yet`, e);
+      }
+    } else if (result.status !== "pending") {
+      console.error(
+        `OpenCook: on-chain logging for post ${postId} not done (${result.status}${
+          result.status === "not_sent" ? ` ${result.reason}` : ""
+        }) — left for the anchor sweep`
+      );
+    }
+    return result;
   } catch (e) {
     console.error("OpenCook: on-chain logging failed", e);
-    return null;
+    return { status: "not_sent", reason: "build_failed", detail: String(e) };
   }
+}
+
+/**
+ * Record a LIVE post-log payment: `posts.tx_id` (only if still NULL) and the
+ * ledger entry → confirmed, in ONE IMMEDIATE transaction. Idempotent; a no-op
+ * unless the entry is live. Shared by the inline path and the resolver.
+ */
+export function recordPostLog(db: DB, txid: string, ledger = serverLedgerFor(db)): boolean {
+  return ledger.tx(() => {
+    const e = ledger.core.get(txid);
+    if (!e || e.kind !== "post_log" || e.state !== "live" || e.postId === undefined) return false;
+    db.prepare("UPDATE posts SET tx_id = ? WHERE id = ? AND tx_id IS NULL").run(txid, e.postId);
+    ledger.core.setState(txid, "confirmed");
+    return true;
+  });
 }

@@ -11,9 +11,14 @@
  * result and, while the entry is live, answers a retap with the same
  * "confirming" result without touching grants, caps, budget, or the wallet.
  *
+ * Batch C: the DURABLE check is now the server send ledger (`bootPost` asks it
+ * for an unresolved free_boot of this post by this booster, and `executeBoot`
+ * repeats that check inside the ledger-insert transaction). This map is kept
+ * as a same-process backup and is cleared by the server resolver once the
+ * ledger has settled the boost (`clearBoostConfirming`).
+ *
  * In-memory, single process (same scope as rate-limit.ts / boot-auth.ts): a
- * restart forgets the map, so a retap after a redeploy is a normal boost again —
- * the same exposure as before this guard existed, bounded by grants and caps.
+ * restart forgets the map — the ledger check still holds across restarts.
  * Bounded: expired entries are pruned on every write and, if the map is still
  * full, the oldest entry is evicted (Map keeps insertion order).
  */
@@ -62,6 +67,11 @@ export function isBoostConfirming(
     return false;
   }
   return true;
+}
+
+/** The server resolver settled this boost (recorded / rejected / released) — forget it. */
+export function clearBoostConfirming(booster: string, postId: number): void {
+  pending.delete(keyFor(booster, postId));
 }
 
 /** Test seam. */

@@ -1,17 +1,21 @@
 /**
- * Full boot workflow coordinator.
- * Validates → prices → scores → splits → broadcasts → records.
- * SQLite bootboard only updates AFTER successful BSV broadcast.
+ * Free (server-funded) boot workflow coordinator.
+ * Validates → prices → scores → splits → signs + ledger (grant consumed in the
+ * same txn) → broadcasts → records once live (inline, or later by the server
+ * resolver). The Bootboard only updates once the payment is network-accepted.
  */
 
 import type BetterSqlite3 from "better-sqlite3";
+import { isUnresolved } from "@/services/bsv/send-ledger";
+import { serverLedgerFor } from "@/services/bsv/server-ledger";
 import {
   getBalance,
   getServerAddress,
   isServerSpendDisabled,
   SERVER_FEE_BUFFER_SATS,
+  sendPayment,
 } from "@/services/bsv/wallet";
-import { buildSplitTransaction } from "./boot-payment";
+import { buildSplitOutputs, type PayoutRow } from "./boot-payment";
 import { FAIRNESS_CONFIG } from "./config";
 import { getBootPrice, getBootPriceForUser } from "./pricing";
 import { calculateSplit } from "./split";
@@ -24,11 +28,15 @@ export interface BootResult {
   recipients: number;
   error?: string;
   isFree: boolean;
-  // The broadcast was attempted but its fate is unknown (timeout, ARC orphan,
-  // unknown answer, conflict) — the boot MAY be on-chain. Terminal: the grant is
-  // already consumed and is NOT refunded, and the caller MUST NOT retry (a retry
-  // rebuilds a new tx → the server double-pays). Phase 2 Build A + Phase 0.
+  // The payment is signed and in the send ledger but not yet accepted (held /
+  // timeout / unknown answer / following our own earlier payment). NOT a
+  // failure: the server resolver re-sends the SAME tx and records it once live.
+  // The grant is consumed (no refund); the caller MUST NOT rebuild. `txid` names
+  // the ledger payment.
   indeterminate?: boolean;
+  // With `indeterminate`: a concurrent request already owned this boost (H3) —
+  // no new payment was made and no grant consumed by THIS call.
+  alreadyConfirming?: boolean;
 }
 
 // Build B: proactive low-balance alert. Greppable console warning when the server
@@ -120,236 +128,310 @@ export async function executeBoot(
     };
   }
 
-  // 7. Step 8 — free-boot idempotency. Consume the grant ATOMICALLY, BEFORE the
-  //    broadcast, so a crash between a successful broadcast (server wallet has
-  //    paid) and the DB record can't let a retry make the server pay twice. The
-  //    monotonic `free_boots_used` counter IS the idempotency key — server-built
-  //    free boots have no client txid to key on. The SELECT + UPDATE run inside
-  //    one synchronous better-sqlite3 transaction, so a concurrent free boot
-  //    (double-click / two tabs) can't both pass the check (closes the TOCTOU
-  //    between bootPost's price read and this consume).
-  //    Accepted tradeoff (DECISIONS.md "Free-boot path consumes the grant BEFORE
-  //    paying"): a broadcast failure AFTER consume loses the user one free boot —
-  //    NOT refunded, because a broadcast failure is ambiguous (the tx may already
-  //    be in the mempool, so a refund could re-open the double-pay). Server-wallet
-  //    protection > one free boot. Deliberately reverses the old C5 bias for this
-  //    server-funded path (SECURITY_AUDIT.md C5).
-  if (isFree) {
-    // Build C: kill-switch. If server spending is disabled, route free boots to
-    // PAID BEFORE consuming the grant (so tripping the switch never strands a
-    // grant). Paid/client boots are unaffected — they spend the user's own funds.
-    // Fail-closed by design: when tripped, the server simply stops spending.
-    if (isServerSpendDisabled()) {
-      console.warn(
-        `OpenCook: server spending DISABLED — routing free boot for post ${postId} to paid`
-      );
-      return {
-        success: false,
-        price: getBootPrice(db),
-        recipients: 0,
-        error: "SERVER_SPEND_DISABLED",
-        isFree: false,
-      };
-    }
-
-    // Build B: pre-consume balance precheck. NEVER consume a free grant for a boot
-    // the server can't pay. Read the spendable balance; if it can't cover price +
-    // fee, route to PAID (client-funded) BEFORE consuming the grant. Fails toward
-    // PAID — a WoC read failure reads low → paid, never fail-open into a doomed
-    // broadcast that would burn the grant (the old dry-wallet bug). Also emits the
-    // proactive low-balance alert. See DECISIONS.md "Dry server wallet routes free
-    // boots to paid" + Phase 2 Build B.
-    const spendable = await getBalance();
-    maybeAlertLowBalance(spendable);
-    if (spendable < actualPrice + SERVER_FEE_BUFFER_SATS) {
-      console.warn(
-        `OpenCook: server wallet can't cover free boot for post ${postId} (${spendable} < ${actualPrice + SERVER_FEE_BUFFER_SATS} sats) — routing to paid`
-      );
-      return {
-        success: false,
-        price: getBootPrice(db),
-        recipients: 0,
-        error: "SERVER_WALLET_LOW",
-        isFree: false,
-      };
-    }
-
-    const consumed = db.transaction(() => {
-      const row = db
-        .prepare("SELECT free_boots_used FROM boot_grants WHERE pubkey = ?")
-        .get(booterAddress) as { free_boots_used: number } | undefined;
-      const used = row?.free_boots_used ?? 0;
-      if (used >= FAIRNESS_CONFIG.freeBootsPerUser) return false;
-      if (row) {
-        db.prepare(
-          "UPDATE boot_grants SET free_boots_used = free_boots_used + 1 WHERE pubkey = ?"
-        ).run(booterAddress);
-      } else {
-        db.prepare(
-          "INSERT INTO boot_grants (pubkey, free_boots_used, total_boots) VALUES (?, 1, 0)"
-        ).run(booterAddress);
-      }
-      return true;
-    })();
-    if (!consumed) {
-      // The grant was exhausted concurrently between bootPost's check and here.
-      // Route to PAID rather than spend the server wallet (fail toward paid).
-      return {
-        success: false,
-        price: getBootPrice(db),
-        recipients: 0,
-        error: "FREE_GRANT_EXHAUSTED",
-        isFree: false,
-      };
-    }
+  // Only a FREE boost is server-funded. bootPost calls this only when the
+  // grant read said free; if it is no longer free here (exhausted by a
+  // concurrent boost), route to PAID — never let the server wallet pay a
+  // non-free boost (before Batch C this path paid the dynamic price from the
+  // server wallet with no grant).
+  if (!isFree) {
+    return {
+      success: false,
+      price: getBootPrice(db),
+      recipients: 0,
+      error: "FREE_GRANT_EXHAUSTED",
+      isFree: false,
+    };
   }
 
-  // 8. Calculate the split
-  let txid: string | undefined;
-  let recipientCount = 0;
-  let split: ReturnType<typeof calculateSplit> | null = null;
-
-  if (platformAddress) {
-    split = calculateSplit(actualPrice, post.pubkey, creatorAddress, platformAddress, weights);
-    recipientCount = split.recipientCount;
-
-    // 7. Build and broadcast the BSV split transaction
-    const result = await buildSplitTransaction(
-      split,
-      postId,
-      booterAddress,
-      post.content_id ?? undefined
+  // Build C: kill-switch. Route free boots to PAID BEFORE anything is built or
+  // consumed (tripping the switch never strands a grant). Fail-closed.
+  if (isServerSpendDisabled()) {
+    console.warn(
+      `OpenCook: server spending DISABLED — routing free boot for post ${postId} to paid`
     );
+    return {
+      success: false,
+      price: getBootPrice(db),
+      recipients: 0,
+      error: "SERVER_SPEND_DISABLED",
+      isFree: false,
+    };
+  }
 
-    if (result.status === "success") {
-      txid = result.txid;
-    } else {
-      // A broadcast that was attempted but not accepted and not definitively
-      // rejected — timeout, ARC orphan ("held"), unknown answer, or a conflict
-      // (the competitor may be our own earlier payment) — is INDETERMINATE: the
-      // tx may be live or become live. Phase 0: it is not recorded here (Batch C
-      // records it once it resolves) and nothing is rebuilt. Any other status
-      // means it definitively did not (or could not) broadcast. All terminal here.
-      const indeterminate =
-        result.status === "broadcast_timeout" || result.status === "broadcast_unresolved";
-      const errorDetail =
-        result.status === "broadcast_failed" || result.status === "build_failed"
-          ? result.error
-          : result.status === "broadcast_unresolved"
-            ? `${result.outcome} ${result.txid} ${result.code}`.trim()
-            : result.status;
-      console.error(
-        `OpenCook: boot split broadcast ${indeterminate ? "UNRESOLVED (indeterminate)" : "FAILED"} for post ${postId}: ${errorDetail}`
-      );
-      // Step 8: the free grant was ALREADY consumed before this broadcast and is
-      // deliberately NOT refunded here — a broadcast failure/timeout is ambiguous
-      // (the tx may have reached the mempool), so refunding could re-open the
-      // double-pay. The user loses one free boot; the server pays at most once
-      // (the accepted tradeoff in DECISIONS.md "consume the grant BEFORE paying").
+  // Build B: pre-consume balance precheck on the SAME spendable view the send
+  // path selects from (confirmed coins + own live change). Fails toward PAID.
+  const spendable = await getBalance();
+  maybeAlertLowBalance(spendable);
+  if (spendable < actualPrice + SERVER_FEE_BUFFER_SATS) {
+    console.warn(
+      `OpenCook: server wallet can't cover free boot for post ${postId} (${spendable} < ${actualPrice + SERVER_FEE_BUFFER_SATS} sats) — routing to paid`
+    );
+    return {
+      success: false,
+      price: getBootPrice(db),
+      recipients: 0,
+      error: "SERVER_WALLET_LOW",
+      isFree: false,
+    };
+  }
+
+  // Split + outputs, built ONCE (the audit record's `ts` is fixed here). The
+  // exact payout rows are stored with the ledger entry; the recorder never
+  // recomputes a split.
+  const split = calculateSplit(actualPrice, post.pubkey, creatorAddress, platformAddress, weights);
+  const { outputs, payouts } = buildSplitOutputs(
+    split,
+    postId,
+    booterAddress,
+    post.content_id ?? undefined
+  );
+  const meta: FreeBootMeta = {
+    booterName,
+    price: actualPrice,
+    recipients: split.recipientCount,
+    payouts,
+  };
+
+  const ledger = serverLedgerFor(db);
+  // Step 8 + Batch C decision 3: the grant is consumed INSIDE the IMMEDIATE
+  // transaction that inserts the signed payment into the send ledger — after
+  // the tx is built and signed, before anything is broadcast. So every consumed
+  // grant has a durable signed payment the resolver will finish, and a build
+  // failure (dry wallet, source tx unavailable) never burns a grant. No refund
+  // later (owner decision, 2026-12-16).
+  const result = await sendPayment({
+    outputs,
+    kind: "free_boot",
+    postId,
+    actor: booterAddress,
+    meta: JSON.stringify(meta),
+    ledger,
+    commit: () => {
+      // H3: the in-flight check, repeated INSIDE the insert transaction (bootPost
+      // checks first, but two concurrent calls can both pass that check).
+      const inflight = ledger.core
+        .all()
+        .find(
+          (e) =>
+            e.kind === "free_boot" &&
+            e.postId === postId &&
+            e.actor === booterAddress &&
+            isUnresolved(e)
+        );
+      if (inflight) return { ok: false, reason: "inflight", txid: inflight.txid };
+      return consumeFreeGrant(db, booterAddress)
+        ? { ok: true }
+        : { ok: false, reason: "grant_exhausted" };
+    },
+  });
+
+  switch (result.status) {
+    case "live": {
+      try {
+        recordFreeBoot(db, result.txid, ledger);
+      } catch (e) {
+        // Paid but not recorded yet: the entry stays live; the resolver retries.
+        console.error(`OpenCook: free boost ${result.txid} live but not recorded yet`, e);
+      }
+      return {
+        success: true,
+        txid: result.txid,
+        price: actualPrice,
+        recipients: split.recipientCount,
+        isFree: true,
+      };
+    }
+    case "pending":
+      // Signed, in the ledger, not yet accepted (held / timeout / following our
+      // own earlier payment). NOT a failure and NEVER retried by rebuilding: the
+      // resolver re-sends the same bytes and records it once live.
+      return {
+        success: false,
+        txid: result.txid,
+        price: actualPrice,
+        recipients: 0,
+        error: "Boost submitted but not yet confirmed",
+        isFree: true,
+        indeterminate: true,
+      };
+    case "rejected":
+      // Final: this payment can never land. The grant stays consumed (no refund,
+      // owner decision). A later tap is a NEW payment, which passes every gate
+      // (grant, per-IP cap, daily ceiling) again.
+      console.error(`OpenCook: free boost for post ${postId} rejected: ${result.detail}`);
       return {
         success: false,
         price: actualPrice,
         recipients: 0,
-        error: indeterminate
-          ? "Boost submitted but not yet confirmed"
-          : `Broadcast failed: ${errorDetail}`,
-        isFree,
-        indeterminate,
+        error: `Broadcast failed: ${result.detail}`,
+        isFree: true,
+      };
+    case "not_sent": {
+      if (result.reason === "commit_refused" && result.detail === "inflight") {
+        // A concurrent request already owns this boost (H3) — answer like a retap.
+        return {
+          success: false,
+          txid: result.txid,
+          price: actualPrice,
+          recipients: 0,
+          error: "Boost submitted but not yet confirmed",
+          isFree: true,
+          indeterminate: true,
+          alreadyConfirming: true,
+        };
+      }
+      if (result.reason === "commit_refused") {
+        // The grant was exhausted concurrently → PAID (no grant consumed).
+        return {
+          success: false,
+          price: getBootPrice(db),
+          recipients: 0,
+          error: "FREE_GRANT_EXHAUSTED",
+          isFree: false,
+        };
+      }
+      if (result.reason === "insufficient_funds" || result.reason === "spend_disabled") {
+        return {
+          success: false,
+          price: getBootPrice(db),
+          recipients: 0,
+          error: result.reason === "spend_disabled" ? "SERVER_SPEND_DISABLED" : "SERVER_WALLET_LOW",
+          isFree: false,
+        };
+      }
+      // Nothing signed was kept and no grant consumed: a retry is safe.
+      return {
+        success: false,
+        price: actualPrice,
+        recipients: 0,
+        error: `Boost not sent: ${result.reason}${result.detail ? ` ${result.detail}` : ""}`,
+        isFree: true,
       };
     }
   }
+}
 
-  // 8. Update SQLite (bootboard + grants + payouts).
-  // For free boots this block is only reached when platformAddress is set AND broadcast succeeded (txid defined).
-  // For unconfigured-wallet boots (no platformAddress) we still record the bootboard entry — no grant to consume.
-  db.transaction(() => {
-    // Close current bootboard holder
-    db.prepare(`
-      UPDATE bootboard SET held_until = datetime('now')
-      WHERE held_until IS NULL
-    `).run();
+/** Atomic check-and-increment of the per-identity free grant (caller holds a txn). */
+function consumeFreeGrant(db: BetterSqlite3.Database, booterAddress: string): boolean {
+  const row = db
+    .prepare("SELECT free_boots_used FROM boot_grants WHERE pubkey = ?")
+    .get(booterAddress) as { free_boots_used: number } | undefined;
+  const used = row?.free_boots_used ?? 0;
+  if (used >= FAIRNESS_CONFIG.freeBootsPerUser) return false;
+  if (row) {
+    db.prepare("UPDATE boot_grants SET free_boots_used = free_boots_used + 1 WHERE pubkey = ?").run(
+      booterAddress
+    );
+  } else {
+    db.prepare(
+      "INSERT INTO boot_grants (pubkey, free_boots_used, total_boots) VALUES (?, 1, 0)"
+    ).run(booterAddress);
+  }
+  return true;
+}
 
-    // New post takes the spot.
-    // boosted_by = BSV address (used for activity feed queries by address)
-    // boosted_by_name = human-readable display name (anon_XXXX)
-    // is_free = 1 when the server wallet paid (user had a free boot grant)
-    const bootboardInsert = db
-      .prepare(`
-      INSERT INTO bootboard (post_id, boosted_by, boosted_by_name, is_free) VALUES (?, ?, ?, ?)
-    `)
-      .run(postId, booterAddress, booterName, isFree ? 1 : 0);
+/** Stored with a free_boot ledger entry at build time. */
+export interface FreeBootMeta {
+  booterName: string;
+  price: number;
+  recipients: number;
+  payouts: PayoutRow[];
+}
 
-    // Use the unique bootboard row ID as bootEventId so multiple boots on the
-    // same post each get their own payout set — prevents double-counting in earnings.
-    const bootEventId = bootboardInsert.lastInsertRowid as number;
+/** ms epoch → SQLite `datetime('now')` text (UTC 'YYYY-MM-DD HH:MM:SS'). */
+function sqliteTime(ms: number): string {
+  return new Date(ms).toISOString().slice(0, 19).replace("T", " ");
+}
 
-    // total_boots counts every delivered boot. `free_boots_used` for free boots
-    // was already consumed BEFORE the broadcast (Step 8), so it is NOT touched
-    // here — this block only records the delivered boot. The grant row already
-    // exists for free boots (the pre-broadcast consume created/updated it).
-    const existing = db
-      .prepare("SELECT pubkey FROM boot_grants WHERE pubkey = ?")
-      .get(booterAddress);
-    if (existing) {
-      db.prepare("UPDATE boot_grants SET total_boots = total_boots + 1 WHERE pubkey = ?").run(
-        booterAddress
+/**
+ * Record a LIVE free boost: bootboard row, total_boots, payouts — and mark the
+ * ledger entry confirmed — in ONE IMMEDIATE transaction (the ledger and the
+ * business rows share the database, so "recorded" and "confirmed" commit
+ * together). ONE implementation for the inline path and the server resolver.
+ * Idempotent: a no-op unless the entry is `live`; payouts already present for
+ * this txid are not inserted twice.
+ *
+ * H4: the boost is dated by its ledger entry's `created_at` (when it was
+ * signed). If a NEWER boost already took the Bootboard (a late-recorded held
+ * boost), this one is inserted as an already-closed history row and never
+ * displaces the newer holder.
+ *
+ * @returns true if this call recorded (or completed) it.
+ */
+export function recordFreeBoot(
+  db: BetterSqlite3.Database,
+  txid: string,
+  ledger = serverLedgerFor(db)
+): boolean {
+  return ledger.tx(() => {
+    const e = ledger.core.get(txid);
+    if (!e || e.kind !== "free_boot" || e.state !== "live" || e.postId === undefined || !e.actor) {
+      return false;
+    }
+    let meta: FreeBootMeta;
+    try {
+      meta = JSON.parse(e.meta ?? "") as FreeBootMeta;
+      if (!Array.isArray(meta.payouts)) throw new Error("no payouts");
+    } catch {
+      // Deterministic: can never be recorded. Finalise loudly (coins stay reserved).
+      console.error(
+        `[OpenCook ALERT] free boost ${txid} is live but its stored meta is unreadable — marked unrecorded`
       );
-    } else {
+      ledger.core.setState(txid, "confirmed", {
+        unrecorded: true,
+        lastSentAt: Date.now(),
+        note: "meta unreadable",
+      });
+      return false;
+    }
+
+    const already = db.prepare("SELECT 1 FROM payouts WHERE txid = ? LIMIT 1").get(txid);
+    if (!already) {
+      const at = sqliteTime(e.createdAt);
+      const newer = db
+        .prepare("SELECT MIN(booted_at) AS t FROM bootboard WHERE booted_at > ?")
+        .get(at) as { t: string | null };
+      let bootEventId: number;
+      if (newer.t) {
+        // H4: superseded while it was confirming → history only.
+        bootEventId = db
+          .prepare(
+            `INSERT INTO bootboard (post_id, boosted_by, boosted_by_name, is_free, booted_at, held_until)
+             VALUES (?, ?, ?, 1, ?, ?)`
+          )
+          .run(e.postId, e.actor, meta.booterName, at, newer.t).lastInsertRowid as number;
+      } else {
+        db.prepare("UPDATE bootboard SET held_until = ? WHERE held_until IS NULL").run(at);
+        bootEventId = db
+          .prepare(
+            `INSERT INTO bootboard (post_id, boosted_by, boosted_by_name, is_free, booted_at)
+             VALUES (?, ?, ?, 1, ?)`
+          )
+          .run(e.postId, e.actor, meta.booterName, at).lastInsertRowid as number;
+      }
+
+      // total_boots counts every delivered boot (free_boots_used was consumed
+      // when the payment was signed — not touched here).
       db.prepare(
-        "INSERT INTO boot_grants (pubkey, free_boots_used, total_boots) VALUES (?, 0, 1)"
-      ).run(booterAddress);
-    }
+        `INSERT INTO boot_grants (pubkey, free_boots_used, total_boots) VALUES (?, 0, 1)
+         ON CONFLICT(pubkey) DO UPDATE SET total_boots = total_boots + 1`
+      ).run(e.actor);
 
-    // Record payouts for audit trail (when split transaction was broadcast)
-    if (split && txid) {
-      if (split.platform.sats > 0) {
-        db.prepare(
-          "INSERT INTO payouts (boot_event_id, recipient_pubkey, recipient_address, amount_sats, payout_type, txid) VALUES (?, ?, ?, ?, ?, ?)"
-        ).run(
+      const ins = db.prepare(
+        "INSERT INTO payouts (boot_event_id, recipient_pubkey, recipient_address, amount_sats, payout_type, txid) VALUES (?, ?, ?, ?, ?, ?)"
+      );
+      for (const p of meta.payouts) {
+        ins.run(
           bootEventId,
-          "platform",
-          split.platform.address,
-          split.platform.sats,
-          "platform",
+          p.recipient_pubkey,
+          p.recipient_address,
+          p.amount_sats,
+          p.payout_type,
           txid
         );
       }
-
-      if (split.creatorBonus.sats > 0) {
-        db.prepare(
-          "INSERT INTO payouts (boot_event_id, recipient_pubkey, recipient_address, amount_sats, payout_type, txid) VALUES (?, ?, ?, ?, ?, ?)"
-        ).run(
-          bootEventId,
-          split.creatorBonus.pubkey,
-          split.creatorBonus.address,
-          split.creatorBonus.sats,
-          "boost_bonus",
-          txid
-        );
-      }
-
-      for (const recipient of split.pool) {
-        if (recipient.sats > 0) {
-          db.prepare(
-            "INSERT INTO payouts (boot_event_id, recipient_pubkey, recipient_address, amount_sats, payout_type, txid) VALUES (?, ?, ?, ?, ?, ?)"
-          ).run(
-            bootEventId,
-            recipient.pubkey,
-            recipient.address,
-            recipient.sats,
-            "pool_share",
-            txid
-          );
-        }
-      }
     }
-  })();
-
-  return {
-    success: true,
-    txid,
-    price: actualPrice,
-    recipients: recipientCount,
-    isFree,
-  };
+    ledger.core.setState(txid, "confirmed");
+    return true;
+  });
 }

@@ -3,7 +3,8 @@ import { db } from "@/lib/db";
 import { rateLimit } from "@/lib/rate-limit";
 import { dailySpendStatus } from "@/lib/server-spend-budget";
 import { pendingAnchorCount } from "@/services/bsv/anchor-sweep";
-import { getBalance, getServerAddress, isServerSpendDisabled } from "@/services/bsv/wallet";
+import { serverLedgerFor } from "@/services/bsv/server-ledger";
+import { getServerAddress, getWalletBalances, isServerSpendDisabled } from "@/services/bsv/wallet";
 import { FAIRNESS_CONFIG } from "@/services/fairness/config";
 
 export const dynamic = "force-dynamic";
@@ -17,8 +18,10 @@ export const dynamic = "force-dynamic";
  * the URL directly to eyeball the snapshot.
  *
  * Exposes NO secrets: never the WIF, never the server ADDRESS (only
- * `addressConfigured`), never any per-user identity. `getBalance()` hits
+ * `addressConfigured`), never any per-user identity, and for the server send
+ * ledger only COUNTS (no txids, addresses or actors). The balance read hits
  * WhatsOnChain, so the snapshot is cached 10s and the route is rate-limited.
+ * Read-only: it never triggers the resolver.
  */
 
 // Backlog above this = the durable anchor sweep is losing ground (it pulls 20
@@ -31,12 +34,29 @@ interface HealthSnapshot {
   ts: string;
   issues: string[];
   wallet: {
+    /** What the wallet holds (WhatsOnChain, any height). Drives `wallet_low`. */
     balanceSats: number;
+    /** What a new payment can use right now (confirmed coins + own live change). */
+    spendableSats: number;
     low: boolean;
     spendDisabled: boolean;
     addressConfigured: boolean;
   };
   anchoring: { pendingCount: number; backlogHigh: boolean };
+  /** Server send ledger (Batch C). `stuck` raises the NON-critical `sends_stuck`. */
+  sends: {
+    pending: number;
+    held: number;
+    liveUnrecorded: number;
+    oldestUnresolvedSec: number;
+    stuck: boolean;
+    stuckLong: boolean;
+    releasedLast24h: number;
+    releasedFreeBoostLast24h: number;
+    unrecordedLast24h: number;
+    releasedFreeBoostUnacked: number;
+    unrecordedFreeBoostUnacked: number;
+  };
   dailySpend: {
     spentSats: number;
     limitSats: number;
@@ -49,9 +69,10 @@ let cached: { snap: HealthSnapshot; at: number } | null = null;
 
 async function buildSnapshot(): Promise<HealthSnapshot> {
   let balanceSats = 0;
+  let spendableSats = 0;
   let balanceReadOk = true;
   try {
-    // ⚠ `strict` is load-bearing, not a nicety. Without it `getBalance()`
+    // ⚠ The strict read is load-bearing, not a nicety. Without it a balance read
     // degrades to an empty UTXO set on any WhatsOnChain failure and returns 0
     // WITHOUT throwing — so a transient upstream blip arrives here as a
     // balance of zero with `balanceReadOk` still true, and reports `wallet_low`
@@ -60,7 +81,9 @@ async function buildSnapshot(): Promise<HealthSnapshot> {
     // (2026-08-14) against a wallet holding ~667k sats and anchoring posts
     // normally. The failure mode that matters is the second one: an operator
     // taught to ignore this alarm will also ignore a genuinely empty wallet.
-    balanceSats = await getBalance({ strict: true });
+    const b = await getWalletBalances(); // strict: throws on a failed read
+    balanceSats = b.totalSats;
+    spendableSats = b.spendableSats;
   } catch {
     balanceReadOk = false; // transient WoC blip — surfaced as an issue, NOT critical
   }
@@ -73,6 +96,8 @@ async function buildSnapshot(): Promise<HealthSnapshot> {
   const pendingCount = pendingAnchorCount(db);
   const backlogHigh = pendingCount > ORPHAN_BACKLOG_ALERT;
 
+  const sends = serverLedgerFor(db).healthCounts();
+
   const spend = dailySpendStatus();
   const ceilingReached = spend.remainingSats <= 0;
 
@@ -83,19 +108,47 @@ async function buildSnapshot(): Promise<HealthSnapshot> {
   if (ceilingReached) issues.push("daily_spend_ceiling_reached");
   if (!addressConfigured) issues.push("no_server_wif");
   if (!balanceReadOk) issues.push("balance_read_failed"); // non-critical (WoC blip)
+  // Non-critical: a server payment has been unresolved > 15 min, or live but
+  // unrecorded > 5 min. Usually clears itself (orphan parent confirms, next
+  // block); persistent → see the runbook (LAUNCH_CHECKLIST "Server send ledger").
+  if (sends.stuck) issues.push("sends_stuck");
+  // CRITICAL (page the operator, audit F1): a payment that went live but could
+  // not be recorded (contributors paid, no Bootboard/payout record), a free
+  // boost released at the 24h bound (a booster lost a boost they were promised),
+  // or anything unresolved for > 2h. A released post_log alone stays
+  // non-critical — the sweep re-anchors it.
+  // Only FREE BOOSTS page (a post log is re-anchored by the sweep — round-2
+  // N2), and only rows the operator has not acked yet (`release-send.mjs
+  // --ack`, round-2 N1) — so one alarm can be cleared and a later, different
+  // alarm (e.g. wallet_low) still flips health back to 503 and emails. The raw
+  // *Last24h counts (all kinds, acked included) stay as informational fields.
+  const sendsUnrecorded = sends.unrecordedFreeBoostUnacked > 0;
+  const sendsReleasedFree = sends.releasedFreeBoostUnacked > 0;
+  if (sendsUnrecorded) issues.push("sends_unrecorded");
+  if (sendsReleasedFree) issues.push("sends_released_free");
+  if (sends.stuckLong) issues.push("sends_stuck_long");
 
   // "ok" = nothing the operator must act on. A failed balance read is a transient
   // WoC hiccup (not operator-actionable), so it does NOT flip ok→false and won't
   // page the operator on every upstream blip. A truly-down server returns no
   // response at all, which the external monitor catches anyway.
-  const critical = low || spendDisabled || backlogHigh || ceilingReached || !addressConfigured;
+  const critical =
+    low ||
+    spendDisabled ||
+    backlogHigh ||
+    ceilingReached ||
+    !addressConfigured ||
+    sendsUnrecorded ||
+    sendsReleasedFree ||
+    sends.stuckLong;
 
   return {
     ok: !critical,
     ts: new Date().toISOString(),
     issues,
-    wallet: { balanceSats, low, spendDisabled, addressConfigured },
+    wallet: { balanceSats, spendableSats, low, spendDisabled, addressConfigured },
     anchoring: { pendingCount, backlogHigh },
+    sends,
     dailySpend: {
       spentSats: spend.spentSats,
       limitSats: spend.limitSats,

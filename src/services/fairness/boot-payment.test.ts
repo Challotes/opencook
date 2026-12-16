@@ -1,115 +1,53 @@
 /**
- * boot-payment's 1s retry may only re-run a failure that happened BEFORE any
- * broadcast attempt (Phase 0 hotfix). After a broadcast of ANY outcome a
- * rebuild mints a new txid and the server could pay twice.
+ * buildSplitOutputs is PURE (Batch C): it builds the outputs + audit record
+ * ONCE and the exact payout rows to record later. There is no retry/rebuild in
+ * this module any more — a held payment is re-sent byte-identically by the
+ * server resolver, never rebuilt here.
  */
 
-import { PrivateKey } from "@bsv/sdk";
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import type { BroadcastResult } from "@/services/bsv/wallet";
-
-const { buildAndBroadcast } = vi.hoisted(() => ({ buildAndBroadcast: vi.fn() }));
-vi.mock("@/services/bsv/wallet", () => ({ buildAndBroadcast }));
-
-import { buildSplitTransaction } from "./boot-payment";
+import { PrivateKey, Utils } from "@bsv/sdk";
+import { describe, expect, it } from "vitest";
+import { buildSplitOutputs } from "./boot-payment";
 import type { SplitResult } from "./split";
 
 const addr = () => PrivateKey.fromRandom().toPublicKey().toAddress().toString();
 
-function split(): SplitResult {
+function split(creatorInPool = false): SplitResult {
+  const creator = addr();
   return {
     totalDistributed: 1_000,
-    recipientCount: 2,
-    platform: { address: addr(), sats: 200 },
-    creatorBonus: { pubkey: "pk", address: addr(), sats: 150 },
-    pool: [{ pubkey: "pk2", address: addr(), sats: 650 }],
+    recipientCount: creatorInPool ? 2 : 3,
+    platform: { pubkey: "platform", address: addr(), sats: 200, type: "platform" },
+    creatorBonus: {
+      pubkey: "pkc",
+      address: creator,
+      sats: creatorInPool ? 0 : 150,
+      type: "boost_bonus",
+    },
+    pool: [{ pubkey: "pk2", address: addr(), sats: creatorInPool ? 800 : 650, type: "pool_share" }],
   } as unknown as SplitResult;
 }
 
-const TXID = "a".repeat(64);
-
-async function run(): Promise<BroadcastResult> {
-  const p = buildSplitTransaction(split(), 1, addr());
-  await vi.advanceTimersByTimeAsync(1_500);
-  return p;
-}
-
-beforeEach(() => {
-  vi.useFakeTimers();
-  buildAndBroadcast.mockReset();
-});
-afterEach(() => vi.useRealTimers());
-
-describe("buildSplitTransaction retry", () => {
-  const terminal: Array<[string, BroadcastResult]> = [
-    ["success", { status: "success", txid: TXID }],
-    ["broadcast_timeout", { status: "broadcast_timeout", txid: TXID }],
-    [
-      "held",
-      { status: "broadcast_unresolved", outcome: "held", txid: TXID, code: "", competingTxs: [] },
-    ],
-    [
-      "indeterminate",
-      {
-        status: "broadcast_unresolved",
-        outcome: "indeterminate",
-        txid: TXID,
-        code: "500",
-        competingTxs: [],
-      },
-    ],
-    [
-      "conflict",
-      {
-        status: "broadcast_unresolved",
-        outcome: "conflict",
-        txid: TXID,
-        code: "DOUBLE_SPEND_ATTEMPTED",
-        competingTxs: ["b".repeat(64)],
-      },
-    ],
-    ["definitive rejection", { status: "broadcast_failed", error: "461 invalid" }],
-    ["spend_disabled", { status: "spend_disabled" }],
-    ["no_wallet", { status: "no_wallet" }],
-  ];
-
-  for (const [name, result] of terminal) {
-    it(`${name} → returned as-is, NO retry (no rebuild)`, async () => {
-      buildAndBroadcast.mockResolvedValue(result);
-      const r = await run();
-      expect(r).toEqual(result);
-      expect(buildAndBroadcast).toHaveBeenCalledTimes(1);
-    });
-  }
-
-  it("build_failed (before broadcast) → retried once after 1s", async () => {
-    buildAndBroadcast
-      .mockResolvedValueOnce({ status: "build_failed", error: "source tx" })
-      .mockResolvedValueOnce({ status: "success", txid: TXID });
-    const r = await run();
-    expect(r).toEqual({ status: "success", txid: TXID });
-    expect(buildAndBroadcast).toHaveBeenCalledTimes(2);
+describe("buildSplitOutputs", () => {
+  it("one output per address + the OP_RETURN audit record last; payout rows match", () => {
+    const s = split();
+    const booter = addr();
+    const { outputs, payouts } = buildSplitOutputs(s, 7, booter, "c".repeat(64));
+    expect(outputs).toHaveLength(4);
+    expect(outputs.slice(0, 3).reduce((n, o) => n + o.satoshis, 0)).toBe(1_000);
+    const opr = outputs[3];
+    expect(opr.satoshis).toBe(0);
+    const text = Utils.toUTF8(opr.lockingScript.chunks[2].data as number[]);
+    const rec = JSON.parse(text);
+    expect(rec).toMatchObject({ type: "boot_split", post_id: 7, booter, funded: "server" });
+    expect(rec.post_cid).toBe("c".repeat(64));
+    expect(payouts.map((p) => p.payout_type)).toEqual(["platform", "boost_bonus", "pool_share"]);
+    expect(payouts.reduce((n, p) => n + p.amount_sats, 0)).toBe(1_000);
   });
 
-  it("insufficient_funds (UTXO race, before broadcast) → retried once", async () => {
-    buildAndBroadcast.mockResolvedValue({ status: "insufficient_funds" });
-    const r = await run();
-    expect(r.status).toBe("insufficient_funds");
-    expect(buildAndBroadcast).toHaveBeenCalledTimes(2);
-  });
-
-  it("a retry that then broadcasts unresolved is not retried again", async () => {
-    buildAndBroadcast
-      .mockResolvedValueOnce({ status: "build_failed", error: "x" })
-      .mockResolvedValueOnce({
-        status: "broadcast_unresolved",
-        outcome: "held",
-        txid: TXID,
-        code: "",
-        competingTxs: [],
-      });
-    const r = await run();
-    expect(r.status).toBe("broadcast_unresolved");
-    expect(buildAndBroadcast).toHaveBeenCalledTimes(2);
+  it("a zero creator bonus (merged into the pool) produces no row and no output", () => {
+    const { outputs, payouts } = buildSplitOutputs(split(true), 1, addr());
+    expect(outputs).toHaveLength(3);
+    expect(payouts.map((p) => p.payout_type)).toEqual(["platform", "pool_share"]);
   });
 });

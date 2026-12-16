@@ -1,0 +1,200 @@
+/**
+ * Server send-ledger resolver (Batch C). Finishes every signed server payment
+ * (free boost, post log) that has not settled:
+ *
+ *   1. record pass  — every `live` entry → recordFreeBoot / recordPostLog
+ *                     (covers a crash between "went live" and "recorded", and
+ *                     entries revived by a conflict-follow). No network, no mutex.
+ *   2. kill-switch  — if spending is disabled, STOP here (decision 6): held
+ *                     entries wait, nothing is re-sent, nothing expires.
+ *   3. resend pass  — under the wallet mutex, up to 3 DUE pending/held entries,
+ *                     oldest first, re-sent BYTE-IDENTICALLY (EF hex), classified
+ *                     and applied by the shared rules (send-flow.ts). Backoff 15s
+ *                     doubling to 5 min. Stops early on a non-answer (ARC
+ *                     unreachable costs one timeout, not three).
+ *   4. record pass again (newly live / revived entries).
+ *   5. 24h bound    — `expire(attempted)`: only entries the network really
+ *                     answered about this pass (`networkAnswered`), or live ones
+ *                     a record attempt was made for. Same rule as the browser.
+ *   6. alerts       — `[OpenCook ALERT]` for a free boost that was released or
+ *                     finalised unrecorded.
+ *   7. retention    — final rows older than 7 days deleted, at most hourly.
+ *
+ * Driven by ambient traffic (`ambientTick`: GET /api/posts every ~5s per open
+ * tab, createPost, bootPost) — no timer, no worker, matching the anchor sweep.
+ * NEVER builds a new payment and never needs to sign anything.
+ */
+
+import { Transaction } from "@bsv/sdk";
+import { clearBoostConfirming } from "@/lib/boost-retap-guard";
+import { db as defaultDb } from "@/lib/db";
+import { recordFreeBoot } from "@/services/fairness/boot-orchestrator";
+import { sweepOrphans } from "./anchor-sweep";
+import { recordPostLog } from "./onchain";
+import { networkAnswered, sendOnce } from "./send-flow";
+import { isFinal, type SendEntry } from "./send-ledger";
+import { type ServerLedger, serverLedgerFor } from "./server-ledger";
+import { isServerSpendDisabled, withWalletMutex } from "./wallet";
+
+type DB = ServerLedger["db"];
+
+const _timing = {
+  resendTimeoutMs: 15_000,
+  maxResendsPerPass: 3,
+  baseBackoffMs: 15_000,
+  maxBackoffMs: 5 * 60_000,
+  retentionEveryMs: 60 * 60_000,
+};
+
+/** Test seam. */
+export function __setResolverTimingForTests(t: Partial<typeof _timing>): void {
+  Object.assign(_timing, t);
+}
+
+let _lastRetentionAt = 0;
+
+export interface ResolveReport {
+  recorded: number;
+  resent: number;
+  expired: string[];
+  paused: boolean;
+}
+
+/** Record one live entry. Returns true if it recorded. Throws on a DB error. */
+function recordEntry(db: DB, ledger: ServerLedger, e: SendEntry): boolean {
+  if (e.kind === "free_boot") return recordFreeBoot(db, e.txid, ledger);
+  if (e.kind === "post_log") return recordPostLog(db, e.txid, ledger);
+  return false;
+}
+
+function recordPass(db: DB, ledger: ServerLedger, attempted: Set<string>): number {
+  let n = 0;
+  for (const e of ledger.unresolved()) {
+    if (e.state !== "live") continue;
+    // A record attempt is this entry's "answer": after 24h a live entry that
+    // still cannot be recorded is finalised unrecorded (with an alert).
+    attempted.add(e.txid);
+    try {
+      if (recordEntry(db, ledger, e)) n++;
+    } catch (err) {
+      console.error(`OpenCook resolver: could not record live ${e.kind} ${e.txid}`, err);
+    }
+  }
+  return n;
+}
+
+async function resendPass(ledger: ServerLedger, attempted: Set<string>): Promise<number> {
+  return withWalletMutex(async () => {
+    const t = Date.now();
+    const due = ledger
+      .unresolved()
+      .filter((e) => (e.state === "pending" || e.state === "held") && (e.nextSendAt ?? 0) <= t)
+      .sort((a, b) => a.createdAt - b.createdAt)
+      .slice(0, _timing.maxResendsPerPass);
+    let sent = 0;
+    for (const d of due) {
+      // Re-read under the mutex: an inline send may have just resolved it.
+      const e = ledger.get(d.txid);
+      if (!e || !(e.state === "pending" || e.state === "held")) continue;
+      let tx: Transaction;
+      try {
+        tx = e.ef ? Transaction.fromHexEF(e.ef) : Transaction.fromHex(e.rawTx);
+      } catch (err) {
+        // Can never be sent — counts as attempted so the 24h bound still frees it.
+        attempted.add(e.txid);
+        console.error(`OpenCook resolver: stored tx ${e.txid} unparseable — left for expiry`, err);
+        continue;
+      }
+      // A `pending` entry found here was sent but its answer never applied
+      // (crash mid-send) — that counts as a non-answer (H2).
+      if (e.state === "pending" && !e.hadNonAnswer) ledger.update(e.txid, { hadNonAnswer: true });
+      const c = await sendOnce(tx, { timeoutMs: _timing.resendTimeoutMs });
+      sent++;
+      const answered = networkAnswered(c);
+      if (answered) attempted.add(e.txid);
+      ledger.apply(ledger.get(e.txid) ?? e, c);
+      const after = ledger.get(e.txid);
+      if (after && (after.state === "pending" || after.state === "held")) {
+        const n = (after.sendFailures ?? 0) + 1;
+        const delay = Math.min(_timing.baseBackoffMs * 2 ** (n - 1), _timing.maxBackoffMs);
+        ledger.update(e.txid, { sendFailures: n, nextSendAt: Date.now() + delay });
+      }
+      if (!answered) break; // ARC unreachable / timing out — don't burn the pass
+    }
+    return sent;
+  });
+}
+
+/** One resolver pass (see the file header). Never throws for a single entry. */
+export async function resolveServerSends(db: DB = defaultDb): Promise<ResolveReport> {
+  const ledger = serverLedgerFor(db);
+  const attempted = new Set<string>();
+  let recorded = recordPass(db, ledger, attempted);
+
+  if (isServerSpendDisabled()) {
+    // Decision 6: no re-sends while spending is disabled; nothing expires
+    // (an expiry needs a network answer). Recording above moved no money.
+    return { recorded, resent: 0, expired: [], paused: true };
+  }
+
+  const resent = await resendPass(ledger, attempted);
+  recorded += recordPass(db, ledger, attempted);
+
+  const expired = ledger.expire(attempted);
+  for (const txid of expired) {
+    const e = ledger.get(txid);
+    if (e?.kind === "free_boot") {
+      console.error(
+        `[OpenCook ALERT] free boost ${txid} (post ${e.postId}) ${
+          e.state === "released"
+            ? "was not confirmed live within 24h — released (not recorded, grant not refunded)"
+            : "went live but could not be recorded within 24h"
+        }`
+      );
+    } else if (e) {
+      console.warn(
+        `OpenCook resolver: post-log ${txid} expired (${e.state}); the sweep re-anchors`
+      );
+    }
+  }
+
+  // The in-memory retap guard is a same-process backup of the ledger's
+  // in-flight check: drop it once the ledger has settled that boost.
+  for (const e of ledger.all()) {
+    if (e.kind === "free_boot" && isFinal(e) && e.actor && e.postId !== undefined) {
+      clearBoostConfirming(e.actor, e.postId);
+    }
+  }
+
+  if (Date.now() - _lastRetentionAt >= _timing.retentionEveryMs) {
+    _lastRetentionAt = Date.now();
+    try {
+      ledger.deleteOldFinals();
+    } catch (err) {
+      console.error("OpenCook resolver: retention cleanup failed", err);
+    }
+  }
+
+  return { recorded, resent, expired, paused: false };
+}
+
+let _tick: Promise<void> | null = null;
+
+/**
+ * Ambient clock: resolver pass, then one anchor-sweep step. Single-flight,
+ * fire-and-forget, never throws. Safe to call on every request.
+ */
+export function ambientTick(db: DB = defaultDb): Promise<void> {
+  if (_tick) return _tick;
+  _tick = (async () => {
+    try {
+      await resolveServerSends(db);
+    } catch (e) {
+      console.error("OpenCook resolver: pass failed", e);
+    }
+    await sweepOrphans(db);
+  })().finally(() => {
+    _tick = null;
+  });
+  return _tick;
+}

@@ -35,7 +35,7 @@
 ### C5: Free boot consumes grant even when broadcast fails — REVERSED (Phase 1 Step 8, 2026-06-14)
 **File:** src/services/fairness/boot-orchestrator.ts
 **Original (2026-03-28) bias:** grant consumed only AFTER successful broadcast — protected the USER's free boot when a broadcast failed.
-**Reversed by Step 8** (DECISIONS.md "Free-boot path consumes the grant BEFORE paying", settled 2026-06-13): the server-funded free path spends the SERVER wallet's money, so the bias is deliberately inverted — `free_boots_used` is now consumed in an atomic check-and-increment transaction BEFORE the broadcast. A crash between a successful broadcast and the DB record can no longer let a retry make the server pay twice (the monotonic counter is the idempotency key — server-built free boots have no client txid). No refund on broadcast failure (ambiguous-failure safety: the tx may already be in the mempool). **Worst case is now "user loses one free boot, server pays once"** instead of "server pays repeatedly." **Hard Rule #3 acknowledged** — owner-sanctioned reversal of a control previously marked FIXED. The original USER-protection logic is unchanged on the paid/client-funded path (which consumes no server grant). **Follow-up (deferred):** refund on a *provably-pre-broadcast* failure status would restore the user's boot on e.g. server-wallet-empty — but needs a trustworthy "definitely did not submit" signal from the wallet/broadcast layer; doing it on the coarse `broadcast_failed` status would be unsafe (re-opens double-pay). Tracked.
+**Reversed by Step 8** (DECISIONS.md "Free-boot path consumes the grant BEFORE paying", settled 2026-06-13): the server-funded free path spends the SERVER wallet's money, so the bias is deliberately inverted — `free_boots_used` is now consumed in an atomic check-and-increment transaction BEFORE the broadcast. A crash between a successful broadcast and the DB record can no longer let a retry make the server pay twice (the monotonic counter is the idempotency key — server-built free boots have no client txid). No refund on broadcast failure (ambiguous-failure safety: the tx may already be in the mempool). **Worst case is now "user loses one free boot, server pays once"** instead of "server pays repeatedly." **Hard Rule #3 acknowledged** — owner-sanctioned reversal of a control previously marked FIXED. The original USER-protection logic is unchanged on the paid/client-funded path (which consumes no server grant). **Follow-up (deferred):** refund on a *provably-pre-broadcast* failure status would restore the user's boot on e.g. server-wallet-empty — but needs a trustworthy "definitely did not submit" signal from the wallet/broadcast layer; doing it on the coarse `broadcast_failed` status would be unsafe (re-opens double-pay). Tracked. **Batch C (2026-12-16, not yet pushed):** the consume moved INTO the server send-ledger insert transaction, after the tx is built and signed and before it is broadcast — so a build-time failure (dry wallet, source tx unavailable, signing) no longer burns a grant, and every consumed grant has a durable signed payment the server resolver finishes (re-sends the same tx, records it once live). The in-flight check for (post, booster) runs inside the same transaction (H3). Still **no refund** after a broadcast (owner decision 2026-12-16). Control strengthened, not weakened.
 
 ### C6: Interrupted upgrade locks user out — FIXED then SUPERSEDED (2026-06-14)
 **File:** src/services/bsv/identity.ts
@@ -254,6 +254,11 @@ terminal `broadcast_timeout` that no retry path re-runs (the grant stays consume
 not refunded; the UI shows no "tap to retry"). Auditor-verified money-safe (mutex
 always releases, no rebuild reachable, no control weakened). See DECISIONS.md
 "Broadcast timeout is INDETERMINATE — never rebuild". Builds B/C/D pending.
+**Batch C (2026-12-16):** a timed-out / orphan-held / unknown broadcast is now a
+`held` server send-ledger entry: its inputs stay reserved and the resolver re-sends
+the SAME tx until it is live (then recorded) or released at the 24h bound after a
+real network answer. Still never rebuilt. The in-memory coin sets and the
+DOUBLE_SPEND self-heal are gone (Phase 0 removed the rebuild half).
 
 **Phase 2 Build B (2026-06-16) — dry-wallet grant-burn — FIXED.** A dry server
 wallet used to consume the user's free-boot grant THEN fail at broadcast with no
@@ -274,7 +279,10 @@ spend the user's funds; boot-confirm re-broadcast uses `parsed.broadcast()`, not
 gated path). Fail-closed (tripped = stops spending); env var (redeploy) with a
 DB-backed runtime toggle as fast-follow. Unit-tested + auditor-verified PASS (no grant
 burned, no paid-path over-reach). See DECISIONS.md "Server-wallet kill-switch". Build
-D (broadcast proxy) optional/pending.
+D (broadcast proxy) optional/pending. **Batch C (2026-12-16):** the switch also
+pauses the server resolver's re-sends of already-signed payments (recording of
+already-live payments continues; nothing expires while paused); the backstop is
+now `sendPayment` (`not_sent: spend_disabled`).
 
 **On-chain money-integrity verification (2026-06-15) — PASS.** Independent
 adversarial audit of all 29 mainnet `boot_split` txs for the test address against

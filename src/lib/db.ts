@@ -1,6 +1,7 @@
 import path from "node:path";
 import Database from "better-sqlite3";
 import { contentId } from "./content-id";
+import { ensureServerSendsTable } from "./server-sends-schema";
 
 let db: ReturnType<typeof Database>;
 
@@ -130,6 +131,9 @@ try {
   db.exec("CREATE INDEX IF NOT EXISTS idx_payouts_recipient ON payouts(recipient_pubkey)");
   db.exec("CREATE INDEX IF NOT EXISTS idx_payouts_address ON payouts(recipient_address)");
   db.exec("CREATE UNIQUE INDEX IF NOT EXISTS idx_payouts_txid ON payouts(txid, recipient_address)");
+
+  // Server send ledger (Batch C) — additive table, see lib/server-sends-schema.ts.
+  ensureServerSendsTable(db);
 } catch (err) {
   throw new Error(
     `OpenCook DB: failed during schema init — ${err instanceof Error ? err.message : String(err)}`

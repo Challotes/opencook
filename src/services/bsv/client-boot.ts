@@ -28,12 +28,14 @@
 
 import { bootAuditPayload } from "@/lib/boot-audit";
 import { bootConfirmMessage } from "@/lib/boot-message";
+import type { ClassifiedBroadcast } from "@/lib/broadcast-outcome";
 import {
-  type ClassifiedBroadcast,
-  classifyBroadcast,
-  isReleasableRejection,
-} from "@/lib/broadcast-outcome";
-import { broadcastTx } from "./broadcast";
+  type AppliedOutcome,
+  applyOutcome as applySharedOutcome,
+  networkAnswered,
+  sendOnce,
+  sendWithOrphanResend as sendWithOrphanResendShared,
+} from "./send-flow";
 import {
   type BootConfirmBody,
   getSendLedger,
@@ -397,15 +399,6 @@ export function selectUtxos(
 
 type BsvTx = import("@bsv/sdk").Transaction;
 
-/** Broadcast, never throwing: a thrown network error is an `indeterminate` outcome. */
-async function sendOnce(tx: BsvTx): Promise<ClassifiedBroadcast> {
-  try {
-    return classifyBroadcast(await broadcastTx(tx));
-  } catch (e) {
-    return classifyBroadcast(e instanceof Error ? e : new Error(String(e)));
-  }
-}
-
 /** Flag a ledger entry as having had a non-answer (see SendEntry.hadNonAnswer). */
 function markNonAnswer(txid: string): void {
   const ledger = getSendLedger();
@@ -415,172 +408,42 @@ function markNonAnswer(txid: string): void {
 
 /**
  * Broadcast a signed tx; while ARC holds it as an orphan, re-send the SAME tx a
- * few times in place (cheap, idempotent). Whatever the outcome after that, the
- * caller follows the ledger rules — never a rebuild.
+ * few times in place (shared rule, send-flow.ts). The browser's timing stays
+ * here so `__setClientBootTimingForTests` still controls it.
  */
-async function sendWithOrphanResend(
+function sendWithOrphanResend(
   tx: BsvTx,
   label: string,
   onRetry?: () => void
 ): Promise<ClassifiedBroadcast> {
-  let c = await sendOnce(tx);
-  for (let i = 0; i < _timing.orphanRetries && c.outcome === "held"; i++) {
-    // This send got a non-answer: remember it before re-sending, so a later
-    // time/policy-dependent rejection cannot release the inputs (H2).
-    markNonAnswer(tx.id("hex") as string);
-    console.log(
-      `[${label}] Parent in orphan mempool — re-sending same tx ${i + 1}/${_timing.orphanRetries}`
-    );
-    onRetry?.();
-    await new Promise((r) => setTimeout(r, _timing.orphanRetryDelayMs));
-    c = await sendOnce(tx);
+  return sendWithOrphanResendShared(tx, label, {
+    retries: _timing.orphanRetries,
+    delayMs: _timing.orphanRetryDelayMs,
+    onNonAnswer: markNonAnswer,
+    onRetry,
+  });
+}
+
+/** Browser side of `onAccepted`: the legacy `_spent` secondary filter. */
+function addInputsToSpent(entry: SendEntry): void {
+  for (const i of entry.inputs) _spent.add(utxoKey(i.txid, i.vout));
+  while (_spent.size > 500) {
+    const first = _spent.values().next().value;
+    if (first) _spent.delete(first);
   }
-  return c;
+  saveSpentSet(_spent);
 }
 
 /**
- * Did the network give a REAL answer about this tx? Anything but indeterminate
- * is one. Of the indeterminate answers, ONLY the tx-specific ARC codes 460/462
- * count (ARC answered about the tx itself, e.g. forever for a tx whose parent
- * vanished, and the 24h bound must still be able to free it). Generic 4xx
- * (400/401/403/404/409/413/425 — auth, routing, policy, proxy) say nothing
- * about the tx: an ARC outage or moved endpoint answering 401/404 to everything
- * must NOT release a payment that may be live (that would unblock its post and
- * let a retry pay twice). Offline / timeouts / 5xx (the SDK reports a thrown
- * fetch as code "500") are not answers either (M1).
- */
-function networkAnswered(c: ClassifiedBroadcast): boolean {
-  if (c.outcome !== "indeterminate") return true;
-  const code = c.code.trim();
-  return code === "460" || code === "462";
-}
-
-type AppliedOutcome =
-  | { kind: "live" }
-  | { kind: "pending"; txid: string }
-  | { kind: "rejected"; detail: string }
-  | { kind: "conflict_foreign"; detail: string };
-
-/**
- * Apply a classified broadcast to a ledger entry. The ONLY place a payment's
- * state changes on a broadcast answer (boots, consolidation, resolver).
+ * Apply a classified broadcast to a browser ledger entry (shared rules in
+ * send-flow.ts). Only paid boosts need recording (boot-confirm); a
+ * consolidation has nothing to record → confirmed.
  */
 function applyOutcome(entry: SendEntry, c: ClassifiedBroadcast): AppliedOutcome {
-  const ledger = getSendLedger();
-  const now = Date.now();
-  switch (c.outcome) {
-    case "live":
-    case "already_known": {
-      // Consolidation has nothing to record → straight to confirmed.
-      ledger.setState(entry.txid, entry.kind === "boot" ? "live" : "confirmed", {
-        lastSentAt: now,
-      });
-      // Our OTHER unresolved payments spending any of the same coins can never
-      // confirm now (held-vs-held siblings: the first to go live wins). Their
-      // inputs shared with this one stay reserved via this live entry.
-      for (const o of ledger.sharingInputs(entry.txid, entry.inputs)) {
-        if (o.state === "pending" || o.state === "held") {
-          ledger.setState(o.txid, "rejected", {
-            lastSentAt: now,
-            note: `conflict: lost to own tx ${entry.txid}`,
-          });
-        }
-      }
-      for (const i of entry.inputs) _spent.add(utxoKey(i.txid, i.vout));
-      while (_spent.size > 500) {
-        const first = _spent.values().next().value;
-        if (first) _spent.delete(first);
-      }
-      saveSpentSet(_spent);
-      return { kind: "live" };
-    }
-    case "held":
-    case "indeterminate":
-      ledger.setState(entry.txid, "held", {
-        lastSentAt: now,
-        hadNonAnswer: true,
-        note: `${c.outcome}: ${c.code} ${c.description}`.trim().slice(0, 200),
-      });
-      return { kind: "pending", txid: entry.txid };
-    case "rejected": {
-      // H2: a time/policy-dependent rejection after an earlier non-answer is NOT
-      // proof the payment is dead (the same bytes may already be live). Keep it
-      // held — inputs reserved, post blocked — until it resolves or the 24h bound.
-      const hadNonAnswer = (ledger.get(entry.txid) ?? entry).hadNonAnswer === true;
-      if (!isReleasableRejection(c, hadNonAnswer)) {
-        ledger.setState(entry.txid, "held", {
-          lastSentAt: now,
-          hadNonAnswer: true,
-          note: `rejected after a non-answer (kept held): ${c.code} ${c.description}`
-            .trim()
-            .slice(0, 200),
-        });
-        return { kind: "pending", txid: entry.txid };
-      }
-      ledger.setState(entry.txid, "rejected", {
-        lastSentAt: now,
-        note: `rejected: ${c.code} ${c.description}`.trim().slice(0, 200),
-      });
-      return { kind: "rejected", detail: `${c.code} ${c.description}`.trim() };
-    }
-    case "conflict": {
-      const ours = ledger.findAny(c.competingTxs).filter((e) => e.txid !== entry.txid);
-      if (ours.length > 0) {
-        // The competitor IS one of our own signed payments — follow it. It is in
-        // the mempool, so it is live: re-reserve its inputs and let the resolver
-        // record it. This entry is the dead duplicate. NEVER rebuild.
-        ledger.setState(entry.txid, "rejected", {
-          lastSentAt: now,
-          note: `conflict: lost to own tx ${ours[0].txid}`,
-        });
-        for (const o of ours) {
-          if (o.state !== "live" && o.state !== "confirmed") {
-            ledger.setState(o.txid, o.kind === "boot" ? "live" : "confirmed", {
-              lastSentAt: now,
-              note: "revived: seen as a competing tx in the mempool",
-            });
-          }
-        }
-        return { kind: "pending", txid: ours[0].txid };
-      }
-      // ARC conflict bodies (466 / "conflict") often carry NO competingTxs. If
-      // another of OUR payments spends any of the same coins, that payment is
-      // the competitor (two tabs, or a resend raced a rebuild) — never rebuild.
-      const siblings = ledger.sharingInputs(entry.txid, entry.inputs);
-      if (siblings.length > 0) {
-        const winner = siblings.find((o) => o.state === "live" || o.state === "confirmed");
-        if (winner) {
-          // A sibling is network-accepted → it won; this entry is the dead duplicate.
-          ledger.setState(entry.txid, "rejected", {
-            lastSentAt: now,
-            note: `conflict: shares inputs with own tx ${winner.txid}`,
-          });
-          return { kind: "pending", txid: winner.txid };
-        }
-        // Only pending/held siblings: ARC may call BOTH sides DOUBLE_SPEND until
-        // one mines, so THIS entry may be the winner. Stay held (inputs reserved,
-        // post blocked); the resolver re-sends both, the first to classify
-        // live/already_known wins and rejects the rest (live case above). Two
-        // siblings that never go live are both released by the 24h bound.
-        ledger.setState(entry.txid, "held", {
-          lastSentAt: now,
-          hadNonAnswer: true,
-          note: `conflict: shares inputs with own unresolved tx ${siblings[0].txid}`,
-        });
-        return { kind: "pending", txid: entry.txid };
-      }
-      // Spent by a tx we don't know (another device / wallet). The coin is gone:
-      // keep it out of selection, do NOT rebuild automatically, and keep the
-      // post blocked from "tap to retry" for FOREIGN_CONFLICT_COOLDOWN_MS
-      // (SendLedger.isPostBlocked).
-      ledger.setState(entry.txid, "rejected", {
-        lastSentAt: now,
-        keepInputsReserved: true,
-        note: `conflict: inputs spent elsewhere ${c.competingTxs.join(",")}`.slice(0, 300),
-      });
-      return { kind: "conflict_foreign", detail: `${c.code} ${c.description}`.trim() };
-    }
-  }
+  return applySharedOutcome(getSendLedger(), entry, c, {
+    needsRecord: (e) => e.kind === "boot",
+    onAccepted: addInputsToSpent,
+  });
 }
 
 /** Sign the boot-confirm message for this txid (booter auth, SECURITY_AUDIT Step 7). */
