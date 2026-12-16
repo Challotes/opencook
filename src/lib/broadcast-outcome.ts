@@ -246,3 +246,25 @@ export function isReleasableRejection(c: ClassifiedBroadcast, hadNonAnswer: bool
 export function isNetworkAccepted(c: ClassifiedBroadcast): boolean {
   return c.outcome === "live" || c.outcome === "already_known";
 }
+
+/**
+ * ARC's synchronous txStatus on a SUCCESS result, or null.
+ *
+ * The @bsv/sdk ARC broadcaster maps every HTTP 2xx to
+ * `{status:"success", message:"<txStatus> <extraInfo>"}` — txStatus is not a
+ * structured field on success, only the first word of `message` (literally
+ * "STORED undefined" when there is no extraInfo). This returns that first
+ * whitespace-delimited token when it looks like an ARC status (uppercase
+ * letters and underscores, starting with a letter, ≤ 40 chars), else null.
+ * Non-success → null.
+ *
+ * Pure. Used today ONLY for observability (lib/arc-status-stats.ts — the F1
+ * evidence step); classifyBroadcast does NOT use it, so it changes no outcome.
+ */
+export function arcTxStatus(result: unknown): string | null {
+  const r = asRecord(result);
+  if (!r || result instanceof Error) return null;
+  if (str(r.status).toLowerCase() !== "success") return null;
+  const token = str(r.message).trim().split(/\s+/)[0] ?? "";
+  return /^[A-Z][A-Z_]{0,39}$/.test(token) ? token : null;
+}
