@@ -1,6 +1,7 @@
 "use server";
 
 import { headers } from "next/headers";
+import { isBoostConfirming, markBoostConfirming } from "@/lib/boost-retap-guard";
 import { type BootAuth, verifyBootAuth } from "@/lib/boot-auth";
 import { screenContent } from "@/lib/content-filter";
 import { contentId } from "@/lib/content-id";
@@ -321,6 +322,10 @@ export interface BootPostResult {
   // treat this as "submitted" and NOT offer a retry (a retry double-pays). No
   // `error` is set so the client doesn't show a failure/retry. Phase 2 Build A.
   indeterminate?: boolean;
+  // With `indeterminate`: this was a RETAP answered by the retap guard — no new
+  // boost was started and no grant was consumed, so the client must not count
+  // another free boost as used.
+  alreadyConfirming?: boolean;
   // The request carried no booster signature — a tab loaded before this deploy.
   // The client shows "Please reload the page." Nothing was spent.
   reload?: boolean;
@@ -351,6 +356,19 @@ export async function bootPost(
   if (typeof boostedByName !== "string" || boostedByName.trim().length === 0)
     return { processingMs: 0, error: "Invalid boostedByName" };
 
+  // Coarse per-IP throttle BEFORE signature verification: verification costs an
+  // SDK import + an ECDSA verify, so junk calls must be bounded before it. Same
+  // IP extraction as the free-boot cap below. A missing IP shares ONE "unknown"
+  // bucket (never fail open). Generous next to the per-identity 30/min limit
+  // below; it only exists to make unauthenticated spam cheap to refuse.
+  const hdrs = await headers();
+  const ip =
+    hdrs.get("x-forwarded-for")?.split(",")[0]?.trim() ||
+    hdrs.get("x-real-ip")?.trim() ||
+    "unknown";
+  const ipRl = rateLimit(`bootpost-ip:${ip}`, { limit: 30, windowMs: 60_000 });
+  if (!ipRl.success) return { processingMs: 0, error: "Rate limit exceeded" };
+
   // Booster authentication — BEFORE anything that reads or spends a grant, the
   // per-IP free-boost bucket, or the server wallet.
   const verdict = await verifyBootAuth(postId, boostedBy, auth);
@@ -371,8 +389,23 @@ export async function bootPost(
   if (!rl.success) return { processingMs: 0, error: "Rate limit exceeded" };
 
   // Check whether the per-identity grant would make this boot free (server pays)
-  // or paid (client must build tx).
+  // or paid (client must build tx). A read only — nothing is consumed here.
   const { isFree: grantAllowsFree, price: bootPrice } = getBootPriceForUser(db, booster);
+
+  // Retap guard (DECISIONS "... Batch C + Phase 0 hotfix", decision 4): this
+  // booster's last FREE boost of this post came back indeterminate (held /
+  // timeout / conflict — the server's payment may be on-chain). Answer the retap
+  // with the same "confirming" result: no grant, no per-IP free-boost slot, no
+  // daily budget, no wallet. Applies ONLY when this boost would otherwise be
+  // server-funded (the grant read above says free): the guard protects the
+  // server wallet from paying twice, and a paid boost costs the server nothing,
+  // so a user whose grants are exhausted is never blocked from PAYING — they go
+  // to the normal paid path (a deliberate, user-funded boost). Keyed on the
+  // VERIFIED address, so nobody can suppress someone else's boost.
+  if (grantAllowsFree && isBoostConfirming(booster, postId)) {
+    const processingMs = Math.round((performance.now() - start) * 100) / 100;
+    return { processingMs, indeterminate: true, isFree: true, alreadyConfirming: true };
+  }
 
   // Per-IP cap on SERVER-FUNDED free boots — additive defense that STACKS WITH
   // the per-identity grant (whichever binds first wins). Only consult/consume
@@ -388,11 +421,6 @@ export async function bootPost(
       isFree = false;
       effectiveBootPrice = getBootPrice(db);
     } else {
-      const hdrs = await headers();
-      const ip =
-        hdrs.get("x-forwarded-for")?.split(",")[0]?.trim() ||
-        hdrs.get("x-real-ip")?.trim() ||
-        "unknown";
       if (!tryConsumeFreeBootForIp(ip)) {
         // IP cap binds → route to paid, exactly like grant exhaustion. The grant
         // path returns price 0, so recompute the real dynamic price for the client.
@@ -424,6 +452,9 @@ export async function bootPost(
       // landed; the grant is consumed, not refunded). Count it against the daily
       // ceiling — over-counting a non-landed tx is the safe direction for a cap.
       recordDailySpend(FREE_BOOT_COST_SATS);
+      // Remember it so a retap of this post answers "confirming" instead of
+      // starting a second server-funded boost (retap guard above).
+      markBoostConfirming(booster, postId);
       return { processingMs, indeterminate: true, isFree: true };
     }
     // Step 8: the free grant was exhausted concurrently (another in-flight boot

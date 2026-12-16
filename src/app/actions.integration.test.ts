@@ -51,11 +51,13 @@ vi.mock("next/headers", () => ({
 
 // ── Imports after mocks ──────────────────────────────────────────────────────
 
+import { headers } from "next/headers";
+import { __resetRetapGuardForTests } from "@/lib/boost-retap-guard";
 import { __resetBootAuthForTests } from "@/lib/boot-auth";
 import { freeBootMessage } from "@/lib/boot-message";
 import { db } from "@/lib/db";
 import { dailySpendStatus, FREE_BOOT_COST_SATS } from "@/lib/server-spend-budget";
-import { isServerSpendDisabled } from "@/services/bsv/wallet";
+import { buildAndBroadcast, isServerSpendDisabled } from "@/services/bsv/wallet";
 import { executeBoot } from "@/services/fairness/boot-orchestrator";
 import { bootPost, createPost, getPosts } from "./actions";
 
@@ -499,5 +501,188 @@ describe("bootPost — booster signature (H5)", () => {
     const again = await bootPost(postId, BOOSTER_ADDR, "anon_h5a6", auth);
     expect(again.error).toBe("Invalid signature");
     expect(executeBoot).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe("bootPost — retap guard after an indeterminate free boost", () => {
+  beforeEach(() => {
+    truncateTables();
+    vi.clearAllMocks();
+    vi.mocked(isServerSpendDisabled).mockReturnValue(false);
+    __resetBootAuthForTests();
+    __resetRetapGuardForTests();
+  });
+
+  function insertPost(): number {
+    const pk = PrivateKey.fromRandom().toPublicKey().toString();
+    const r = db
+      .prepare("INSERT INTO posts (content, author_name, signature, pubkey) VALUES (?,?,?,?)")
+      .run("bootable", "anon_rt00", "fakesig", pk);
+    return r.lastInsertRowid as number;
+  }
+
+  /** executeBoot mock that consumes a grant (as the real one does) and returns indeterminate. */
+  function indeterminateConsumingGrant() {
+    vi.mocked(executeBoot).mockImplementation(async (_db, _postId, booter) => {
+      db.prepare(
+        `INSERT INTO boot_grants (pubkey, free_boots_used, total_boots) VALUES (?, 1, 1)
+         ON CONFLICT(pubkey) DO UPDATE SET free_boots_used = free_boots_used + 1`
+      ).run(booter);
+      return {
+        success: false,
+        indeterminate: true,
+        isFree: true,
+        price: 1000,
+        recipients: 0,
+        error: "Boost submitted but not yet confirmed",
+      };
+    });
+  }
+
+  function grantsUsed(): number {
+    const row = db
+      .prepare("SELECT free_boots_used FROM boot_grants WHERE pubkey = ?")
+      .get(BOOSTER_ADDR) as { free_boots_used: number } | undefined;
+    return row?.free_boots_used ?? 0;
+  }
+
+  it("retap → same confirming result; no grant, no budget, no wallet", async () => {
+    const postId = insertPost();
+    indeterminateConsumingGrant();
+    const first = await signedBootPost(postId, "anon_rt01");
+    expect(first.indeterminate).toBe(true);
+    expect(first.alreadyConfirming).toBeUndefined();
+    expect(grantsUsed()).toBe(1);
+
+    const spentBefore = dailySpendStatus().spentSats;
+    vi.mocked(executeBoot).mockClear();
+    const retap = await signedBootPost(postId, "anon_rt01");
+    expect(retap.indeterminate).toBe(true);
+    expect(retap.isFree).toBe(true);
+    expect(retap.alreadyConfirming).toBe(true);
+    expect(retap.error).toBeUndefined();
+    expect(grantsUsed()).toBe(1);
+    expect(executeBoot).not.toHaveBeenCalled();
+    expect(buildAndBroadcast).not.toHaveBeenCalled();
+    expect(dailySpendStatus().spentSats).toBe(spentBefore);
+  });
+
+  it("a different post by the same booster is unaffected", async () => {
+    const postA = insertPost();
+    const postB = insertPost();
+    indeterminateConsumingGrant();
+    await signedBootPost(postA, "anon_rt02");
+    vi.mocked(executeBoot).mockClear();
+    const r = await signedBootPost(postB, "anon_rt02");
+    expect(r.alreadyConfirming).toBeUndefined();
+    expect(executeBoot).toHaveBeenCalledTimes(1);
+    expect(grantsUsed()).toBe(2);
+  });
+
+  it("after the 60-minute TTL → a normal boost again", async () => {
+    const postId = insertPost();
+    indeterminateConsumingGrant();
+    vi.useFakeTimers({ toFake: ["Date"] });
+    try {
+      vi.setSystemTime(new Date("2026-12-16T10:00:00Z"));
+      tsCounter = Date.now(); // sign with the faked clock
+      expect((await signedBootPost(postId, "anon_rt03")).indeterminate).toBe(true);
+      expect(grantsUsed()).toBe(1);
+      vi.setSystemTime(new Date("2026-12-16T11:00:01Z"));
+      vi.mocked(executeBoot).mockClear();
+      tsCounter = Date.now();
+      const r = await signedBootPost(postId, "anon_rt03");
+      expect(r.alreadyConfirming).toBeUndefined();
+      expect(executeBoot).toHaveBeenCalledTimes(1);
+      expect(grantsUsed()).toBe(2);
+    } finally {
+      vi.useRealTimers();
+      tsCounter = Date.now();
+    }
+  });
+
+  it("grants exhausted → the retap goes to the PAID path, never blocked", async () => {
+    const postId = insertPost();
+    indeterminateConsumingGrant();
+    await signedBootPost(postId, "anon_rt04");
+    // Exhaust the remaining free grants.
+    db.prepare("UPDATE boot_grants SET free_boots_used = 1000 WHERE pubkey = ?").run(BOOSTER_ADDR);
+    vi.mocked(executeBoot).mockClear();
+    const r = await signedBootPost(postId, "anon_rt04");
+    expect(r.requiresPayment).toBe(true);
+    expect(r.alreadyConfirming).toBeUndefined();
+    expect(executeBoot).not.toHaveBeenCalled();
+  });
+});
+
+describe("bootPost — per-IP throttle before signature verification", () => {
+  const defaultHeaders = new Map([
+    ["x-forwarded-for", "10.0.0.1"],
+    ["x-real-ip", "10.0.0.1"],
+  ]);
+
+  beforeEach(() => {
+    truncateTables();
+    vi.clearAllMocks();
+    vi.mocked(isServerSpendDisabled).mockReturnValue(false);
+    __resetBootAuthForTests();
+    __resetRetapGuardForTests();
+  });
+
+  function insertPost(): number {
+    const pk = PrivateKey.fromRandom().toPublicKey().toString();
+    const r = db
+      .prepare("INSERT INTO posts (content, author_name, signature, pubkey) VALUES (?,?,?,?)")
+      .run("bootable", "anon_ip00", "fakesig", pk);
+    return r.lastInsertRowid as number;
+  }
+
+  const junk = { pubkey: "02ab", ts: Date.now(), signature: "3006" };
+
+  it("31st call from one IP in a minute is refused before verification (auth not consumed)", async () => {
+    const postId = insertPost();
+    vi.mocked(headers).mockResolvedValue(
+      new Map([["x-forwarded-for", "10.7.7.7, 10.0.0.9"]]) as never
+    );
+    try {
+      for (let i = 0; i < 30; i++) {
+        const r = await bootPost(postId, BOOSTER_ADDR, "anon_ip01", junk);
+        expect(r.error).toBe("Invalid signature");
+      }
+      const auth = bootAuth(postId);
+      const limited = await bootPost(postId, BOOSTER_ADDR, "anon_ip01", auth);
+      expect(limited.error).toBe("Rate limit exceeded");
+      expect(executeBoot).not.toHaveBeenCalled();
+
+      // Another IP is unaffected — and the SAME authorization still verifies,
+      // proving the throttled call never reached (or consumed it in) verification.
+      vi.mocked(headers).mockResolvedValue(new Map([["x-forwarded-for", "10.8.8.8"]]) as never);
+      vi.mocked(executeBoot).mockResolvedValue({
+        success: true,
+        isFree: true,
+        txid: "freetxid_ip",
+        price: 1000,
+        recipients: 1,
+      });
+      const other = await bootPost(postId, BOOSTER_ADDR, "anon_ip01", auth);
+      expect(other.success).toBe(true);
+    } finally {
+      vi.mocked(headers).mockResolvedValue(defaultHeaders as never);
+    }
+  });
+
+  it("missing IP headers → one shared 'unknown' bucket (no fail-open)", async () => {
+    const postId = insertPost();
+    vi.mocked(headers).mockResolvedValue(new Map() as never);
+    try {
+      for (let i = 0; i < 30; i++) {
+        const r = await bootPost(postId, BOOSTER_ADDR, "anon_ip02", junk);
+        expect(r.error).toBe("Invalid signature");
+      }
+      const limited = await bootPost(postId, BOOSTER_ADDR, "anon_ip02", junk);
+      expect(limited.error).toBe("Rate limit exceeded");
+    } finally {
+      vi.mocked(headers).mockResolvedValue(defaultHeaders as never);
+    }
   });
 });

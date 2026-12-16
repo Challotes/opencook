@@ -159,7 +159,8 @@ export function useBoot(opts: UseBootOptions = {}) {
           // it is recorded. Phase 2 Build A + Phase 0 hotfix.
           clearTimeout(extendedTimer);
           clearTimeout(preparingTimer);
-          onFreeBootUsed?.();
+          // A guarded retap started no new boost — don't count another grant.
+          if (!result.alreadyConfirming) onFreeBootUsed?.();
           onBooted?.();
           noticeBoot(BOOST_CONFIRMING);
           return { success: false, pending: true };

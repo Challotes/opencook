@@ -1,0 +1,75 @@
+/**
+ * Retap guard for free boosts that came back indeterminate (DECISIONS "Server
+ * wallet adopts the send ledger (Batch C) + Phase 0 hotfix", decision 4: a slow
+ * free boost shows "Boost sent — confirming…", and a retap consumes no grant).
+ *
+ * When a server-funded boost's broadcast is unresolved (held / timeout /
+ * conflict) the payment MAY be on-chain. Until Batch C's ledger can resolve it,
+ * a retap of the same post by the same booster must not start a NEW free boost
+ * (new grant, new IP-bucket slot, new budget charge, a second server payment).
+ * `bootPost` records `(verified booster, postId)` here on an indeterminate
+ * result and, while the entry is live, answers a retap with the same
+ * "confirming" result without touching grants, caps, budget, or the wallet.
+ *
+ * In-memory, single process (same scope as rate-limit.ts / boot-auth.ts): a
+ * restart forgets the map, so a retap after a redeploy is a normal boost again —
+ * the same exposure as before this guard existed, bounded by grants and caps.
+ * Bounded: expired entries are pruned on every write and, if the map is still
+ * full, the oldest entry is evicted (Map keeps insertion order).
+ */
+
+export const RETAP_GUARD_TTL_MS = 60 * 60 * 1000; // 60 minutes
+export const RETAP_GUARD_MAX_ENTRIES = 10_000;
+
+const pending = new Map<string, number>(); // `${booster}:${postId}` → recorded-at (ms)
+
+function keyFor(booster: string, postId: number): string {
+  return `${booster}:${postId}`;
+}
+
+function prune(now: number): void {
+  for (const [k, at] of pending) if (now - at >= RETAP_GUARD_TTL_MS) pending.delete(k);
+}
+
+/** Remember that this booster's free boost of this post is unresolved. */
+export function markBoostConfirming(
+  booster: string,
+  postId: number,
+  now: number = Date.now()
+): void {
+  prune(now);
+  const key = keyFor(booster, postId);
+  pending.delete(key); // re-insert so a refreshed entry is the newest
+  while (pending.size >= RETAP_GUARD_MAX_ENTRIES) {
+    const oldest = pending.keys().next().value;
+    if (oldest === undefined) break;
+    pending.delete(oldest);
+  }
+  pending.set(key, now);
+}
+
+/** True while an unresolved free boost of this post by this booster is live. */
+export function isBoostConfirming(
+  booster: string,
+  postId: number,
+  now: number = Date.now()
+): boolean {
+  const key = keyFor(booster, postId);
+  const at = pending.get(key);
+  if (at === undefined) return false;
+  if (now - at >= RETAP_GUARD_TTL_MS) {
+    pending.delete(key);
+    return false;
+  }
+  return true;
+}
+
+/** Test seam. */
+export function __resetRetapGuardForTests(): void {
+  pending.clear();
+}
+
+/** Test seam: current entry count. */
+export function __retapGuardSizeForTests(): number {
+  return pending.size;
+}
