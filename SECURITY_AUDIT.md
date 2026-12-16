@@ -104,7 +104,7 @@
 
 ## MEDIUM (8 findings — before public launch)
 
-- M1: PBKDF2 at 100k iterations (increase to 600k)
+- M1: PBKDF2 at 100k iterations (increase to 600k). **IN PROGRESS (2026-12-16):** R1 (read-both) is built. The app and recovery file read the new `enc2:` 600k format, but every write is still 100k until R2 ships, 2–4 weeks after R1 is live. Existing users stay at 100k until they change their passphrase (no upgrade-on-unlock). See DECISIONS "PBKDF2 600k: read-both R1, then write R2".
 - M2: Backup file contains plaintext WIF — PARTIAL. Protected users: WIF is AES-256-GCM encrypted in the recovery file (passphrase required to decrypt). Unprotected users: the "Show recovery key" / "Save recovery file" paths still expose plaintext WIF. **Note (2026-06-14):** the combined-file rotation path that encrypted the prior key under the new passphrase has been removed (rotation no longer exists). The plaintext exposure surface is unchanged from before Stage 7.
 - M3: Migration signature has no timestamp validation — SUPERSEDED (2026-06-14). `migrateIdentity` and the `migrations` table removed with key rotation.
 - M4: Rate limiter is in-memory, resets on restart

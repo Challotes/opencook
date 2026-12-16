@@ -101,7 +101,7 @@
 - [ ] Deferred activation prompt (nudge at earnings threshold) — future
 - [ ] Session timeout for encrypted identities (auto-lock after inactivity) — future
 - [ ] Device sync via QR code (faster identity import between devices) — future
-- [ ] PBKDF2 increase to 600k iterations — future (when real funds flow)
+- [ ] PBKDF2 increase to 600k iterations: R1 (read-both) built 2026-12-16; R2 (write 600k) pending. See "Next up".
 
 ## Phase 5: Self-Funded Posting — PARTIAL
 
@@ -342,6 +342,8 @@ A boost went out while ARC was holding its parent tx as an orphan; the old code 
 ## Next up (order agreed 2026-12-16)
 
 1. **Fork batch D — stronger passphrase hashing (PBKDF2).** Release 1 reads old + new formats; release 2 writes the new one, so nobody is locked out. Phone-test sign-in + recovery file after each.
+   - [x] **R1 (read-both) built 2026-12-16** on branch `feat/pbkdf2-read-both`. Not pushed. Next: owner review, then the phone test, then merge and deploy.
+   - [ ] R2 (write `enc2:` at 600k), 2–4 weeks after R1 is live, after a cheap-Android timing check.
 2. **Fork batch E — framework + security patches.** Next.js bump (regenerated lockfile), dependency audit fixes, dev-only CSP tidy, Dockerfile `npm ci`.
 3. **Contribution template repo** for other OpenCook projects.
 4. **Small fixes:** Genesis-button blank-feed bug; the deferred items above.

@@ -61,6 +61,18 @@
 - Works on Chrome, Safari, Edge; Firefox needs passphrase fallback
 - Medium implementation effort, best security/UX tradeoff
 
+### PBKDF2 600k: read-both R1, then write R2 (settled 2026-12-16)
+
+Raising the passphrase KDF from 100k to 600k PBKDF2-SHA256 iterations ships in **two releases**, from fork commits b0ase/openbook@00f8af5 + @5278c33 (hand-applied, adapted).
+
+- **Why two releases.** The old envelope `enc:` (salt | iv | ct) hardcodes 100k. The new `enc2:` stores a version byte (2) and the iteration count. Code that can't read `enc2:` treats it as a wrong passphrase, so rolling back from a release that WRITES `enc2:` to one that can't READ it locks people out. So the reader ships first.
+- **R1 (built 2026-12-16, branch `feat/pbkdf2-read-both`).** `crypto.ts` reads both formats. `encryptWif` still WRITES `enc:` at 100k. The recovery-file template's inline decrypt reads both, with the same bounds as `crypto.ts` (interpolated from it). R1 has no security benefit by itself. It only makes R2 safe to roll back. Gate: `backup-selfdecrypt.test.ts` runs the decrypt code the file actually ships, plus an owner phone test of a freshly saved file.
+- **Bounds.** V2 needs version byte 2 and iterations within [1,000, **2,000,000**]. The fork used 10M, which means about 10–30 s of frozen phone on a crafted blob. 2M leaves about 3× headroom over 600k. Never raise `MAX_ITERS` or the write cost without an earlier release that can already read it.
+- **R2 (later).** Flip `encryptWif` to write `enc2:` at 600k, and update the template comment and tests. The R2 template must still read V1. **Ship R2 only after R1 has been live everywhere for 2–4 weeks** (long-lived tabs and iOS PWAs must reload), and after a phone timing check on a cheap Android (sign-in under ~1.5 s, passphrase change under ~3 s).
+- **One-way after R2.** Once R2 ships, the rollback floor is R1, **never a pre-R1 commit**. Pre-R1 code reads an `enc2:` store or file as "wrong passphrase". No key is destroyed, but the user is locked out until the code is rolled forward again.
+- **No upgrade-on-unlock (dropped from the fork).** The fork re-encrypted on unlock by rebuilding the store from a snapshot taken before an `await`, with no compare-and-swap. A restore or passphrase change in another tab during the derive would be overwritten (lost update), and the write's `storage` event signs other tabs out. Consequence: existing users stay at 100k after R2 until they change their passphrase, and files saved before R2 stay 100k. R2 protects new material only. A CAS-guarded upgrade could be an R3.
+- `fileVersion` stays 1. `identity.ts` and CSP are unchanged. The fork's unrelated `next.config.ts` `img-src https:` relaxation was dropped.
+
 ## Self-Funded Posting (settled)
 
 - Server pays for posts by default (~0.00001 BSV per post)
