@@ -4,8 +4,10 @@ import { useCallback, useEffect, useRef, useState, useTransition } from "react";
 import { InstallBookmark } from "@/components/InstallBookmark";
 import { PermanenceGate } from "@/components/PermanenceGate";
 import { useIdentityContext } from "@/contexts/IdentityContext";
+import { useSkewReload } from "@/hooks/useSkewReload";
 import { useVoiceToText } from "@/hooks/useVoiceToText";
 import { MAX_POST_LENGTH, normalizePostContent } from "@/lib/post-content";
+import { isLikelySkewError, saveSkewDraft, takeSkewDraft } from "@/lib/stale-deploy";
 import { AgentChat } from "./AgentChat";
 import { createPost } from "./actions";
 
@@ -32,6 +34,7 @@ export function PostForm({
   const [justPosted, setJustPosted] = useState(false);
   const [resumeNudge, setResumeNudge] = useState(false);
   const { identity, needsUnlock, sign, requireIdentity } = useIdentityContext();
+  const handleSkew = useSkewReload();
   // Set when the user tries to submit while locked — drives a focus + amber
   // border pulse once identity arrives, so the user knows their draft is
   // waiting and can hit Enter to send.
@@ -71,6 +74,14 @@ export function PostForm({
     toggle: toggleMic,
     dismissError: dismissMicError,
   } = useVoiceToText(handleTranscript);
+
+  // Restore a draft saved just before a stale-deploy reload (see performSubmit).
+  // Reuses handleTranscript's append + native-input-event path so the send button
+  // and counter pick it up.
+  useEffect(() => {
+    const draft = takeSkewDraft();
+    if (draft) handleTranscript(draft);
+  }, [handleTranscript]);
 
   // Refocus textarea after post completes
   const wasPendingRef = useRef(false);
@@ -116,13 +127,27 @@ export function PostForm({
           formData.set("signature", sig.signature);
           formData.set("pubkey", sig.pubkey);
         }
-        const result = await createPost(formData);
-        if (!result.ok) {
-          onPostRejected?.(tempId, result.reason);
+        try {
+          const result = await createPost(formData);
+          if (!result.ok) {
+            onPostRejected?.(tempId, result.reason);
+          }
+        } catch (err) {
+          // Stale bundle: the createPost action no longer exists on the server, so
+          // nothing was posted. Keep the user's text across the reload, drop the
+          // optimistic row, and refresh. If the loop guard blocks the reload, put
+          // the text back in the box instead.
+          if (!isLikelySkewError(err)) throw err;
+          saveSkewDraft(content);
+          onPostRejected?.(tempId);
+          if (!handleSkew(err)) {
+            takeSkewDraft();
+            handleTranscript(content);
+          }
         }
       });
     },
-    [onPostCreated, onPostRejected, sign]
+    [onPostCreated, onPostRejected, sign, handleSkew, handleTranscript]
   );
 
   function submitForm(): void {

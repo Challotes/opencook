@@ -7,12 +7,14 @@ import { HomeScreenWelcomeGate } from "@/components/HomeScreenWelcomeGate";
 import { InAppPromptModal } from "@/components/InAppPromptModal";
 import { InstallPitch } from "@/components/InstallPitch";
 import { IosStorageToast } from "@/components/IosStorageToast";
+import { NewVersionBar } from "@/components/NewVersionBar";
 import { SignInModal } from "@/components/SignInModal";
 import { BootProvider, useBootContext } from "@/contexts/BootContext";
 import { IdentityProvider, useIdentityContext } from "@/contexts/IdentityContext";
 import { InstallProvider } from "@/contexts/InstallContext";
 import { useFeedPolling } from "@/hooks/useFeedPolling";
 import { useScrollTracker } from "@/hooks/useScrollTracker";
+import { useSkewReload } from "@/hooks/useSkewReload";
 import { MAX_POST_LENGTH } from "@/lib/post-content";
 import { timeAgo } from "@/lib/utils";
 import type { BootboardData, Post } from "@/types";
@@ -58,6 +60,7 @@ function FeedContent({
 }) {
   const { identity, requestSaveRecovery } = useIdentityContext();
   const { bootError, bootNotice } = useBootContext();
+  const handleSkew = useSkewReload();
 
   // LIVE (newest, default) vs ORIGIN (oldest → read forward). `fading` drives the
   // cross-fade between them.
@@ -67,6 +70,7 @@ function FeedContent({
   const {
     posts: serverPosts,
     bootboard,
+    serverVersion,
     refresh,
   } = useFeedPolling({
     initialPosts,
@@ -247,11 +251,14 @@ function FeedContent({
       });
       setOriginHasMore(page.length === 100);
       if (page.length) lastOriginIdRef.current = page[page.length - 1].id;
+    } catch (err) {
+      // Stale bundle → refresh; any other failure is retried on the next sentinel hit.
+      handleSkew(err);
     } finally {
       fwdLoadingRef.current = false;
       setIsLoadingForward(false);
     }
-  }, []);
+  }, [handleSkew]);
   useEffect(() => {
     originHasMoreRef.current = originHasMore;
   }, [originHasMore]);
@@ -308,11 +315,13 @@ function FeedContent({
         return [...asc.filter((p) => !seen.has(p.id)), ...prev];
       });
       if (page.length < 100) setLiveHasMore(false); // last page → Genesis caps the top
+    } catch (err) {
+      handleSkew(err);
     } finally {
       olderLoadingRef.current = false;
       setIsLoadingOlder(false);
     }
-  }, [scrollRef]);
+  }, [scrollRef, handleSkew]);
   useEffect(() => {
     loadOlderRef.current = loadOlder;
   }, [loadOlder]);
@@ -355,7 +364,15 @@ function FeedContent({
     if (fading) return;
     setFading(true);
     const started = Date.now();
-    const oldest = await getOldestPosts();
+    let oldest: Post[];
+    try {
+      oldest = await getOldestPosts();
+    } catch (err) {
+      // Stale bundle → refresh; otherwise just un-fade and stay in LIVE.
+      handleSkew(err);
+      setFading(false);
+      return;
+    }
     const wait = 220 - (Date.now() - started);
     if (wait > 0) await new Promise((r) => setTimeout(r, wait));
     setOriginPosts(oldest);
@@ -364,7 +381,7 @@ function FeedContent({
     lastOriginIdRef.current = oldest.at(-1)?.id;
     setMode("origin");
     requestAnimationFrame(() => setFading(false));
-  }, [fading]);
+  }, [fading, handleSkew]);
 
   // "↓ Latest" → LIVE: cross-fade back to a CLEAN newest window (scroll-up state
   // does not persist across a Genesis round-trip).
@@ -463,6 +480,7 @@ function FeedContent({
 
   return (
     <div className="flex flex-col h-[100dvh]">
+      <NewVersionBar serverVersion={serverVersion} />
       <Header
         isAtTop={isAtTop}
         genesisHydrated={genesisHydrated}

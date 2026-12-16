@@ -1,31 +1,7 @@
 "use client";
 
 import { useEffect, useState } from "react";
-
-// Error-message/name fragments that indicate a STALE-DEPLOY skew (an old client
-// bundle calling assets/server-actions a newer deploy no longer serves) or a
-// failed dynamic import — all of which a fresh page load fixes. We only ever
-// auto-reload for THESE; every other error falls through to the manual screen.
-const SKEW_PATTERNS = [
-  "ChunkLoadError",
-  "Loading chunk",
-  "Failed to fetch dynamically imported module",
-  "error loading dynamically imported module",
-  "Importing a module script failed",
-  "Failed to find Server Action",
-];
-
-// One-shot guard: if we reloaded for a skew error within this window and still
-// land back here, we're looping on a genuine error — stop reloading and show the
-// manual screen instead. Time-based (not a permanent flag) so an unrelated skew
-// later in the same session can still self-heal.
-const RELOAD_GUARD_KEY = "oc_skew_reload_at";
-const RELOAD_GUARD_MS = 10_000;
-
-function isLikelySkewError(error: Error): boolean {
-  const haystack = `${error.name} ${error.message}`;
-  return SKEW_PATTERNS.some((p) => haystack.includes(p));
-}
+import { isLikelySkewError, reloadForNewVersion } from "@/lib/stale-deploy";
 
 export default function ErrorPage({
   error,
@@ -37,23 +13,9 @@ export default function ErrorPage({
 
   useEffect(() => {
     if (!isLikelySkewError(error)) return;
-    let last = 0;
-    try {
-      last = Number(sessionStorage.getItem(RELOAD_GUARD_KEY)) || 0;
-    } catch {
-      // sessionStorage unavailable (private mode / blocked) — fall through to a
-      // single reload attempt; without the guard we simply can't loop-protect.
-    }
-    // Reloaded very recently for this and we're still here → it's looping, not
-    // skew. Leave the manual screen up.
-    if (Date.now() - last < RELOAD_GUARD_MS) return;
-    try {
-      sessionStorage.setItem(RELOAD_GUARD_KEY, String(Date.now()));
-    } catch {
-      // ignore — see note above
-    }
-    setReloading(true);
-    window.location.reload();
+    // Loop-guarded (see lib/stale-deploy.ts): if we just reloaded and are still
+    // here it is a genuine error — leave the manual screen up.
+    if (reloadForNewVersion()) setReloading(true);
   }, [error]);
 
   if (reloading) {

@@ -41,5 +41,13 @@ export async function GET(request: NextRequest) {
     countIds.length > 0 ? getPostCounts(countIds) : Promise.resolve([]),
   ]);
 
-  return NextResponse.json({ posts, bootboard, updated, counts });
+  // `version` = this build's id (inlined by next.config.ts; null in dev). Open tabs
+  // compare it with their own bundle to offer a refresh after a deploy.
+  return NextResponse.json({
+    posts,
+    bootboard,
+    updated,
+    counts,
+    version: process.env.NEXT_PUBLIC_BUILD_ID || null,
+  });
 }

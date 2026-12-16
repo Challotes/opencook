@@ -4,6 +4,7 @@ import { useCallback } from "react";
 import { bootPost } from "@/app/actions";
 import { useBootContext } from "@/contexts/BootContext";
 import { useIdentityContext } from "@/contexts/IdentityContext";
+import { useSkewReload } from "@/hooks/useSkewReload";
 import { freeBootMessage } from "@/lib/boot-message";
 import {
   clientSideBoot,
@@ -53,6 +54,7 @@ export function useBoot(opts: UseBootOptions = {}) {
   } = useBootContext();
 
   const { sign } = useIdentityContext();
+  const handleSkew = useSkewReload();
 
   const isBooting = bootingPostId !== null;
 
@@ -308,9 +310,13 @@ export function useBoot(opts: UseBootOptions = {}) {
         onBooted?.();
         releaseBoot();
         return { success: true };
-      } catch {
+      } catch (err) {
         clearTimeout(extendedTimer);
         clearTimeout(preparingTimer);
+        // Stale bundle: the bootPost server action no longer exists on the server.
+        // That call is the FIRST step (before anything is signed or spent), so a
+        // reload loses nothing; any signed payment is already in the send ledger.
+        if (handleSkew(err)) return { success: false };
         return failOrConfirming(postId);
       }
     },
@@ -322,6 +328,7 @@ export function useBoot(opts: UseBootOptions = {}) {
       failBoot,
       noticeBoot,
       failOrConfirming,
+      handleSkew,
       dismissConsolidationWarning,
       onBooted,
       onFreeBootUsed,

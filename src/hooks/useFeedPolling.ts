@@ -11,6 +11,8 @@ interface FeedPollingResult {
   // update live from ANY boot source (Bootboard re-boot, other users, server
   // wallet) — not just this client's own optimistic +1.
   counts?: { id: number; boot_count: number }[];
+  // The server's build id (absent on an old server) — see lib/stale-deploy.ts.
+  version?: string | null;
 }
 
 interface UseFeedPollingOptions {
@@ -30,6 +32,7 @@ export function useFeedPolling({
 }: UseFeedPollingOptions) {
   const [posts, setPosts] = useState<Post[]>(initialPosts);
   const [bootboard, setBootboard] = useState<BootboardData>(initialBootboard);
+  const [serverVersion, setServerVersion] = useState<string | null>(null);
   const timerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const isFetchingRef = useRef(false);
   const pausedRef = useRef(paused);
@@ -76,6 +79,7 @@ export function useFeedPolling({
       const data: FeedPollingResult = await res.json();
 
       setBootboard(data.bootboard);
+      if (typeof data.version === "string") setServerVersion(data.version);
 
       // tx_id confirmations (posts that just gained a chain icon)
       const updatedMap =
@@ -154,5 +158,5 @@ export function useFeedPolling({
     };
   }, [fetchFeed, intervalMs]);
 
-  return { posts, setPosts, bootboard, setBootboard, refresh: fetchFeed };
+  return { posts, setPosts, bootboard, setBootboard, serverVersion, refresh: fetchFeed };
 }

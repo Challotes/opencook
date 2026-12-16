@@ -1,6 +1,17 @@
 import type { NextConfig } from "next";
 
+// Per-build identity, inlined into BOTH the server bundle (/api/posts reports it)
+// and the client bundle (compared against it) via `env`. A new deploy always
+// gets a new value — the commit SHA alone would not (server-action IDs change on
+// every rebuild, even of the same commit), so a build timestamp is appended.
+// Dev/test: empty -> the "new version" bar is never shown. See lib/stale-deploy.ts.
+const BUILD_ID =
+  process.env.NODE_ENV === "production"
+    ? `${(process.env.RAILWAY_GIT_COMMIT_SHA ?? process.env.VERCEL_GIT_COMMIT_SHA ?? "").slice(0, 8)}-${Date.now().toString(36)}`
+    : "";
+
 const nextConfig: NextConfig = {
+  env: { NEXT_PUBLIC_BUILD_ID: BUILD_ID },
   reactCompiler: true,
   turbopack: {
     resolveAlias: {
