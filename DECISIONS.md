@@ -73,6 +73,13 @@ Raising the passphrase KDF from 100k to 600k PBKDF2-SHA256 iterations ships in *
 - **No upgrade-on-unlock (dropped from the fork).** The fork re-encrypted on unlock by rebuilding the store from a snapshot taken before an `await`, with no compare-and-swap. A restore or passphrase change in another tab during the derive would be overwritten (lost update), and the write's `storage` event signs other tabs out. Consequence: existing users stay at 100k after R2 until they change their passphrase, and files saved before R2 stay 100k. R2 protects new material only. A CAS-guarded upgrade could be an R3.
 - `fileVersion` stays 1. `identity.ts` and CSP are unchanged. The fork's unrelated `next.config.ts` `img-src https:` relaxation was dropped.
 
+## Stale-deploy handling: reload in action callers, banner on version mismatch (settled 2026-12-16)
+
+A tab/PWA left open across a deploy keeps the old bundle, and server-action IDs change on every build, so its action calls can never succeed again. Decisions:
+- **Auto-reload where the user already hit the failure.** Every server-action caller's catch (`useBoot`, `PostForm`, the Feed history loaders) checks `isLikelySkewError`, shows "OpenCook was updated — refreshing…" and reloads once (shared 10s sessionStorage loop guard with `error.tsx`). Safe for money: `bootPost` is the only action in the boost flow and runs BEFORE anything is signed; a signed payment is written to the send ledger (localStorage) before broadcast and the resolver re-sends it after reload; `/api/boot-confirm` is a route, not an action. A typed post is saved to sessionStorage and restored after the reload.
+- **Banner, not reload, on the poll.** `/api/posts` returns the build id (`NEXT_PUBLIC_BUILD_ID`, set once per build in `next.config.ts`: commit SHA + build timestamp, inlined into both server and client). A mismatch shows a dismissible "tap to refresh" bar. The poll NEVER reloads on its own: the user may be typing, reading, or mid-flow. Missing field (old server) or unset id (dev/tests) shows nothing.
+- The id includes a timestamp because a rebuild of the same commit still changes action IDs.
+
 ## Self-Funded Posting (settled)
 
 - Server pays for posts by default (~0.00001 BSV per post)
