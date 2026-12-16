@@ -2,6 +2,16 @@
 
 > Short summaries of each working session. AI agents: add an entry before ending any significant session.
 
+## 2026-12-16 — Boost send ledger (branch `fix/boost-send-ledger`) + code-auditor review fixes
+
+- **Category:** money-path bug fix (paid boosts) + tests. Done in a separate clone with dummy keys. NOT pushed, NOT merged.
+- **Incident (2026-12-15):** two paid boosts 15s apart; ARC answered the second `SEEN_IN_ORPHAN_MEMPOOL`; the browser treated it as failure and "tap to retry" rebuilt the same payment from the same coin with a new txid → five `DOUBLE_SPEND_ATTEMPTED`; the original went live, was mined, and was never recorded.
+- **Fix (earlier commits on the branch):** one shared ARC result classifier (`src/lib/broadcast-outcome.ts`); a per-payment send ledger written BEFORE broadcast that reserves its coins and is re-sent byte-identically, never rebuilt (`src/services/bsv/send-ledger.ts`, `src/services/bsv/client-boot.ts`); `boot-confirm` records only live txs (`src/app/api/boot-confirm/route.ts`); quiet "Boost sent — confirming…" UI instead of tap-to-retry (`useBoot.ts`, `BootContext.tsx`, `BootToast.tsx`, `Feed.tsx`). DECISIONS "Send ledger: a signed payment owns its coins…".
+- **Review fixes (auditor: SHIP WITH FIXES), each with fail-before/pass-after tests:** M1 resolver re-sends/confirms BEFORE the 24h expiry and only expires entries attempted that pass; M2 boot-confirm returns 202 pending (not 422) for any non-accepted, non-conflict re-broadcast answer, and the client keeps re-posting on any confirm 4xx until 24h; M3 `rejected` is an allow-list (460/462/other 4xx → indeterminate); M4 conflict with no matching competingTxs follows an own ledger entry sharing an input, foreign conflict blocks retry for a 10-min cooldown; L3 one payout row per address (summed) — a tx paying one address twice no longer false-409s. DECISIONS entry amended ("REVISED 2026-12-16").
+- **Verified:** lint clean, unit 304/304, integration 56/56, build OK.
+- **Deferred:** server-wallet adoption of the ledger (Batch C); ARC `X-WaitFor` headers; L1 self-credit window (the booter should be proven by the input scripts — needs a DECISIONS call); L2 early ARC statuses (STORED / ANNOUNCED treated as live); L4 cross-tab lock on ledger read-modify-write; L5 insufficient-funds message while coins are reserved by pending sends; L6 ledger storage size; no React UI tests for the confirming states.
+- **Next:** owner review of the branch → push/merge only with approval.
+
 ## 2026-12-15 — First fork pull (b0ase/openbook): 4 fixes imported with credit + fork-pull credit rules
 
 - **Category:** bug fixes (imported) + process / attribution. Done in a separate clone with dummy keys; three-agent planned, code-auditor reviewed (SHIP WITH FIXES → fixes applied).
