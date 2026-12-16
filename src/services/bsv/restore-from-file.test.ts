@@ -49,6 +49,14 @@ describe("parseRecoveryText", () => {
     });
   });
 
+  it("passes a V2 ('enc2:') payload through verbatim (PBKDF2 R1 read-both)", () => {
+    const json = `{"wif_encrypted":"enc2:AgAJJ8Abc","name":"anon_v2","fileVersion":1}`;
+    expect(parseRecoveryText(json)).toEqual({
+      ok: true,
+      payload: { kind: "encrypted", wif_encrypted: "enc2:AgAJJ8Abc", name: "anon_v2" },
+    });
+  });
+
   // --- Restore policy: legacy files are rejected ---
 
   it("rejects an encrypted file with no version stamp (pre-policy file)", () => {
