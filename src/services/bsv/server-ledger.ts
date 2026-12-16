@@ -314,6 +314,10 @@ export class ServerLedger {
     releasedLast24h: number;
     releasedFreeBoostLast24h: number;
     unrecordedLast24h: number;
+    /** CRITICAL basis: free boosts released in 24h, not yet acked by the operator. */
+    releasedFreeBoostUnacked: number;
+    /** CRITICAL basis: free boosts live-but-unrecorded in 24h, not yet acked. */
+    unrecordedFreeBoostUnacked: number;
   } {
     const t = this.now();
     const by = this.db
@@ -329,13 +333,19 @@ export class ServerLedger {
         `SELECT
            SUM(CASE WHEN state = 'released' THEN 1 ELSE 0 END) AS released,
            SUM(CASE WHEN state = 'released' AND kind = 'free_boot' THEN 1 ELSE 0 END) AS released_free,
-           SUM(CASE WHEN unrecorded = 1 THEN 1 ELSE 0 END) AS unrecorded
+           SUM(CASE WHEN unrecorded = 1 THEN 1 ELSE 0 END) AS unrecorded,
+           SUM(CASE WHEN state = 'released' AND kind = 'free_boot' AND acked = 0
+                    THEN 1 ELSE 0 END) AS released_free_unacked,
+           SUM(CASE WHEN unrecorded = 1 AND kind = 'free_boot' AND acked = 0
+                    THEN 1 ELSE 0 END) AS unrecorded_free_unacked
          FROM server_sends WHERE last_sent_at >= ? AND state IN ('released','confirmed')`
       )
       .get(t - SEND_EXPIRY_MS) as {
       released: number | null;
       released_free: number | null;
       unrecorded: number | null;
+      released_free_unacked: number | null;
+      unrecorded_free_unacked: number | null;
     };
     const STUCK_UNSENT_MS = 15 * 60_000;
     const STUCK_UNRECORDED_MS = 5 * 60_000;
@@ -352,6 +362,8 @@ export class ServerLedger {
       releasedLast24h: finals.released ?? 0,
       releasedFreeBoostLast24h: finals.released_free ?? 0,
       unrecordedLast24h: finals.unrecorded ?? 0,
+      releasedFreeBoostUnacked: finals.released_free_unacked ?? 0,
+      unrecordedFreeBoostUnacked: finals.unrecorded_free_unacked ?? 0,
     };
   }
 }

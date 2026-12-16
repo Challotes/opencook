@@ -13,7 +13,7 @@ vi.mock("./broadcast", () => ({ broadcastTx }));
 
 import { db } from "@/lib/db";
 import { executeBoot } from "@/services/fairness/boot-orchestrator";
-import { releaseSend } from "../../../scripts/release-send.mjs";
+import { ackSend, releaseSend } from "../../../scripts/release-send.mjs";
 import { serverLedgerFor } from "./server-ledger";
 import { __resetWalletForTests, __setWalletTimingForTests } from "./wallet";
 
@@ -113,5 +113,37 @@ describe("operator release tool (scripts/release-send.mjs)", () => {
     expect(done).toMatchObject({ ok: true, released: true });
     expect(ledger().get(heldTxid)?.state).toBe("released");
     expect(releaseSend(db, heldTxid, { apply: true }).ok).toBe(false); // already final
+    // A tool release is acknowledged automatically (the operator doesn't page themselves).
+    expect(ledger().healthCounts()).toMatchObject({
+      releasedFreeBoostLast24h: 1,
+      releasedFreeBoostUnacked: 0,
+    });
+  });
+});
+
+describe("operator ack (release-send.mjs --ack)", () => {
+  it("dry run by default; acks one final entry with apply; refuses unresolved entries", async () => {
+    addFunding(50_000);
+    addFunding(40_000);
+    broadcastTx.mockResolvedValue(ORPHAN);
+    const held = (await executeBoot(db, insertPost(), BOOSTER, "anon_boost")).txid as string;
+    broadcastTx.mockResolvedValue(SUCCESS);
+    const live = (await executeBoot(db, insertPost(), BOOSTER_2, "anon_two")).txid as string;
+    // Simulate the resolver giving up on recording it (24h bound).
+    ledger().setState(live, "confirmed", { unrecorded: true });
+    db.prepare("UPDATE server_sends SET last_sent_at = ? WHERE txid = ?").run(Date.now(), live);
+    expect(ledger().healthCounts().unrecordedFreeBoostUnacked).toBe(1);
+
+    expect(ackSend(db, held, { apply: true })).toMatchObject({ ok: false, acked: false });
+    const dry = ackSend(db, live);
+    expect(dry).toMatchObject({ ok: true, acked: false });
+    expect(ledger().healthCounts().unrecordedFreeBoostUnacked).toBe(1);
+
+    expect(ackSend(db, live, { apply: true })).toMatchObject({ ok: true, acked: true });
+    expect(ledger().healthCounts()).toMatchObject({
+      unrecordedFreeBoostUnacked: 0,
+      unrecordedLast24h: 1,
+    });
+    expect(ackSend(db, "nothex").ok).toBe(false);
   });
 });

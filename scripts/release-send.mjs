@@ -20,10 +20,18 @@
  * booster keeps the boost they lost; no grant refund); a released post log is
  * re-anchored by the anchor sweep with a new tx.
  *
+ * Acknowledging an alarm: /api/health pages (503) for a free boost that was
+ * released or left unrecorded in the last 24h. Once the operator has looked at
+ * it, `--ack <txid> --apply` marks that row acknowledged and the critical
+ * issue clears (the informational counts keep it). An operator release sets
+ * the ack itself (you don't page yourself).
+ *
  * Usage (POSIX shell, e.g. `railway run` / a container shell):
  *   DATABASE_PATH=/data/local.db node scripts/release-send.mjs
  *   DATABASE_PATH=/data/local.db node scripts/release-send.mjs --txid <txid>
  *   DATABASE_PATH=/data/local.db node scripts/release-send.mjs --txid <txid> --release
+ *   DATABASE_PATH=/data/local.db node scripts/release-send.mjs --ack <txid>           (dry run)
+ *   DATABASE_PATH=/data/local.db node scripts/release-send.mjs --ack <txid> --apply
  */
 import path from "node:path";
 import { pathToFileURL } from "node:url";
@@ -84,7 +92,7 @@ export function releaseSend(db, txid, { apply = false, now = Date.now() } = {}) 
   const r = db
     .prepare(
       `UPDATE server_sends
-       SET state = 'released', last_sent_at = ?, rev = rev + 1,
+       SET state = 'released', last_sent_at = ?, rev = rev + 1, acked = 1,
            note = ?
        WHERE txid = ? AND state IN ('pending','held')`
     )
@@ -105,8 +113,56 @@ export function releaseSend(db, txid, { apply = false, now = Date.now() } = {}) 
   };
 }
 
+const FINAL = ["confirmed", "rejected", "released"];
+
+/**
+ * Acknowledge the health alarm for one FINAL entry (released / unrecorded), or
+ * with apply=false say what would happen. Refuses unresolved entries (they are
+ * still being worked on — nothing to acknowledge yet).
+ * @returns {{ ok: boolean, acked: boolean, message: string, entry?: object }}
+ */
+export function ackSend(db, txid, { apply = false } = {}) {
+  if (!/^[0-9a-f]{64}$/i.test(txid ?? "")) {
+    return { ok: false, acked: false, message: "a 64-hex txid is required: --ack <txid>" };
+  }
+  const entry = db
+    .prepare(
+      "SELECT txid, kind, state, post_id, unrecorded, acked, note FROM server_sends WHERE txid = ?"
+    )
+    .get(txid.toLowerCase());
+  if (!entry) return { ok: false, acked: false, message: `no ledger entry ${txid}` };
+  if (!FINAL.includes(entry.state)) {
+    return {
+      ok: false,
+      acked: false,
+      entry,
+      message: `REFUSED: ${txid} is ${entry.state} (unresolved) — nothing to acknowledge yet.`,
+    };
+  }
+  if (entry.acked) {
+    return { ok: true, acked: true, entry, message: `${txid} is already acknowledged.` };
+  }
+  if (!apply) {
+    return {
+      ok: true,
+      acked: false,
+      entry,
+      message: `DRY RUN: would acknowledge ${entry.kind} ${txid} (state ${entry.state}${entry.unrecorded ? ", unrecorded" : ""}). Re-run with --apply to do it.`,
+    };
+  }
+  db.prepare("UPDATE server_sends SET acked = 1, rev = rev + 1 WHERE txid = ?").run(entry.txid);
+  return {
+    ok: true,
+    acked: true,
+    entry,
+    message: `acknowledged ${entry.kind} ${txid}: its health alarm is cleared.`,
+  };
+}
+
 function main(argv) {
   const args = argv.slice(2);
+  const ackIdx = args.indexOf("--ack");
+  if (ackIdx >= 0) return mainAck(args[ackIdx + 1], args.includes("--apply"));
   const txidIdx = args.indexOf("--txid");
   const txid = txidIdx >= 0 ? args[txidIdx + 1] : undefined;
   const apply = args.includes("--release");
@@ -146,6 +202,30 @@ function main(argv) {
       return 0;
     }
     const res = releaseSend(db, txid, { apply });
+    (res.ok ? console.log : console.error)(res.message);
+    return res.ok ? 0 : 1;
+  } finally {
+    db.close();
+  }
+}
+
+function openDb(writable) {
+  const file = process.env.DATABASE_PATH || path.join(process.cwd(), "local.db");
+  const db = new Database(file, { readonly: !writable, fileMustExist: true });
+  db.pragma("busy_timeout = 5000");
+  return db;
+}
+
+function mainAck(txid, apply) {
+  let db;
+  try {
+    db = openDb(apply);
+  } catch (e) {
+    console.error(`cannot open the database: ${e instanceof Error ? e.message : String(e)}`);
+    return 1;
+  }
+  try {
+    const res = ackSend(db, txid, { apply });
     (res.ok ? console.log : console.error)(res.message);
     return res.ok ? 0 : 1;
   } finally {

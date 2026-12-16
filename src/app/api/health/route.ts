@@ -54,6 +54,8 @@ interface HealthSnapshot {
     releasedLast24h: number;
     releasedFreeBoostLast24h: number;
     unrecordedLast24h: number;
+    releasedFreeBoostUnacked: number;
+    unrecordedFreeBoostUnacked: number;
   };
   dailySpend: {
     spentSats: number;
@@ -115,8 +117,13 @@ async function buildSnapshot(): Promise<HealthSnapshot> {
   // boost released at the 24h bound (a booster lost a boost they were promised),
   // or anything unresolved for > 2h. A released post_log alone stays
   // non-critical — the sweep re-anchors it.
-  const sendsUnrecorded = sends.unrecordedLast24h > 0;
-  const sendsReleasedFree = sends.releasedFreeBoostLast24h > 0;
+  // Only FREE BOOSTS page (a post log is re-anchored by the sweep — round-2
+  // N2), and only rows the operator has not acked yet (`release-send.mjs
+  // --ack`, round-2 N1) — so one alarm can be cleared and a later, different
+  // alarm (e.g. wallet_low) still flips health back to 503 and emails. The raw
+  // *Last24h counts (all kinds, acked included) stay as informational fields.
+  const sendsUnrecorded = sends.unrecordedFreeBoostUnacked > 0;
+  const sendsReleasedFree = sends.releasedFreeBoostUnacked > 0;
   if (sendsUnrecorded) issues.push("sends_unrecorded");
   if (sendsReleasedFree) issues.push("sends_released_free");
   if (sends.stuckLong) issues.push("sends_stuck_long");

@@ -11,6 +11,7 @@
 - **Still open:** code-auditor review (twice, per the design); owner review; manual post-deploy checks in LAUNCH_CHECKLIST "Server send ledger".
 - **Next:** auditor review of this branch → fixes → owner approval → push/merge only with approval.
 - **Round-1 code-auditor review: SHIP AFTER FIXES — applied (new commit):** F1 health pages the operator on `sends_unrecorded` / `sends_released_free` (released counter split by kind) / `sends_stuck_long` (>2h); F2 no backwards ledger state moves (guard in the shared `applyOutcome`, browser single-tab behaviour unchanged); L1 retention keeps unrecorded rows; L2 resolver-level H2 test (timeout then 465 → held, inputs reserved); L3 alert says "not confirmed live"; L8 release tool `busy_timeout`; F3 first-deploy runbook item; deviation (a) marked pending owner confirmation in DECISIONS. **Deferred (not done):** L4 the per-IP free-boost slot is consumed even when the boost then routes to paid; L5 wallet-mutex latency (resolver resends + inline sends serialise); L6 each ledger call re-reads the whole 24h window; L7 a single-coin wallet has one chain (runbook covers funding several coins).
+- **Round-2 code-auditor review: SHIP** + two health follow-ups (new commit): N1 additive `acked` column, critical counts skip acked rows, `release-send.mjs --ack <txid> [--apply]`, tool releases auto-ack, LAUNCH_CHECKLIST "How to clear an alarm"; N2 only free boosts count toward critical `sends_unrecorded`. Still not pushed.
 
 ## 2026-12-16 — Phase 0 server hotfix (branch `fix/server-phase0`)
 

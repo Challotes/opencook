@@ -15,6 +15,10 @@ import type BetterSqlite3 from "better-sqlite3";
  *   actor, address, raw_tx, ef, inputs_json, change_*, spend_sats, meta_json,
  *   created_at. The store's UPDATE lists only the mutable columns, so "a signed
  *   payment's bytes never change" is enforced by the SQL itself.
+ * - `acked` = 1 once the operator acknowledged a critical alarm for this row
+ *   (scripts/release-send.mjs `--ack`, or an operator release): the CRITICAL
+ *   health counts skip acked rows so one alarm can be cleared (round-2 N1).
+ *   Added after the table shipped on the branch → also added by ALTER below.
  * - `rev` is bumped on every UPDATE; updates are conditional on the rev the
  *   writer read (lost-update guard across processes, on top of IMMEDIATE
  *   transactions).
@@ -46,9 +50,20 @@ export function ensureServerSendsTable(db: BetterSqlite3.Database): void {
       unrecorded           INTEGER NOT NULL DEFAULT 0,
       had_non_answer       INTEGER NOT NULL DEFAULT 0,
       note                 TEXT,
-      rev                  INTEGER NOT NULL DEFAULT 0
+      rev                  INTEGER NOT NULL DEFAULT 0,
+      acked                INTEGER NOT NULL DEFAULT 0
     )
   `);
+  // Additive column for a table created before `acked` existed. Guarded like
+  // db.ts addColumnIfMissing: parallel `next build` workers may race the ADD.
+  const cols = db.prepare("PRAGMA table_info(server_sends)").all() as { name: string }[];
+  if (!cols.some((c) => c.name === "acked")) {
+    try {
+      db.exec("ALTER TABLE server_sends ADD COLUMN acked INTEGER NOT NULL DEFAULT 0");
+    } catch (err) {
+      if (!(err instanceof Error && /duplicate column name/i.test(err.message))) throw err;
+    }
+  }
   db.exec("CREATE INDEX IF NOT EXISTS idx_server_sends_state ON server_sends(state, last_sent_at)");
   db.exec("CREATE INDEX IF NOT EXISTS idx_server_sends_ref ON server_sends(kind, post_id, actor)");
 }

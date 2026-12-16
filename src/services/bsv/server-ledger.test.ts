@@ -170,6 +170,23 @@ describe("ledger core over SQLite", () => {
     expect(l.get(H("b"))).toBeDefined();
   });
 
+  it("adds the `acked` column to a table created before it existed (N1 migration)", () => {
+    const db = new Database(":memory:");
+    db.exec(`CREATE TABLE server_sends (txid TEXT PRIMARY KEY, kind TEXT NOT NULL, state TEXT NOT NULL,
+      post_id INTEGER, actor TEXT, address TEXT NOT NULL, raw_tx TEXT NOT NULL, ef TEXT,
+      inputs_json TEXT NOT NULL, change_vout INTEGER, change_sats INTEGER,
+      spend_sats INTEGER NOT NULL DEFAULT 0, meta_json TEXT, created_at INTEGER NOT NULL,
+      last_sent_at INTEGER NOT NULL, next_send_at INTEGER, send_failures INTEGER NOT NULL DEFAULT 0,
+      keep_inputs_reserved INTEGER NOT NULL DEFAULT 0, unrecorded INTEGER NOT NULL DEFAULT 0,
+      had_non_answer INTEGER NOT NULL DEFAULT 0, note TEXT, rev INTEGER NOT NULL DEFAULT 0)`);
+    const l = new ServerLedger(db, clock);
+    const cols = db.prepare("PRAGMA table_info(server_sends)").all() as { name: string }[];
+    expect(cols.some((c) => c.name === "acked")).toBe(true);
+    l.tx(() => l.core.add(entry(H("a"))));
+    expect(l.get(H("a"))?.state).toBe("pending");
+    new ServerLedger(db, clock); // idempotent
+  });
+
   it("deleteOldFinals never deletes an unrecorded row (L1)", () => {
     const l = new ServerLedger(new Database(":memory:"), clock);
     l.tx(() => l.core.add(entry(H("a"), { state: "confirmed", unrecorded: true })));

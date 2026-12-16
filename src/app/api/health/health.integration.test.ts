@@ -146,14 +146,15 @@ describe("health route — integration", () => {
     state: string;
     ageMs: number;
     unrecorded?: number;
+    acked?: number;
   }): Promise<void> {
     const { db } = await import("@/lib/db");
     const t = Date.now() - over.ageMs;
     db.prepare(
       `INSERT INTO server_sends (txid, kind, state, post_id, actor, address, raw_tx, inputs_json,
-         created_at, last_sent_at, unrecorded)
-       VALUES (?, ?, ?, 1, '1SomeBooster', '1Server', '00', '[]', ?, ?, ?)`
-    ).run(randomTxid(), over.kind, over.state, t, t, over.unrecorded ?? 0);
+         created_at, last_sent_at, unrecorded, acked)
+       VALUES (?, ?, ?, 1, '1SomeBooster', '1Server', '00', '[]', ?, ?, ?, ?)`
+    ).run(randomTxid(), over.kind, over.state, t, t, over.unrecorded ?? 0, over.acked ?? 0);
   }
   function randomTxid(): string {
     return Array.from(
@@ -188,6 +189,39 @@ describe("health route — integration", () => {
     body = await res.json();
     expect(res.status).toBe(503);
     expect(body.issues).toContain("sends_released_free");
+  });
+
+  it("N2: an unrecorded POST LOG is informational only (200) — the sweep re-anchors it", async () => {
+    const { GET } = await import("./route");
+    await sendRow({ kind: "post_log", state: "confirmed", ageMs: 60_000, unrecorded: 1 });
+    const res = await GET(makeRequest(nextIp()));
+    const body = await res.json();
+    expect(res.status).toBe(200);
+    expect(body.issues).not.toContain("sends_unrecorded");
+    expect(body.sends).toMatchObject({ unrecordedLast24h: 1, unrecordedFreeBoostUnacked: 0 });
+  });
+
+  it("N1: acked free-boost alarms (unrecorded / released) no longer page; the raw counts keep them", async () => {
+    const { GET } = await import("./route");
+    await sendRow({
+      kind: "free_boot",
+      state: "confirmed",
+      ageMs: 60_000,
+      unrecorded: 1,
+      acked: 1,
+    });
+    await sendRow({ kind: "free_boot", state: "released", ageMs: 60_000, acked: 1 });
+    const res = await GET(makeRequest(nextIp()));
+    const body = await res.json();
+    expect(res.status).toBe(200);
+    expect(body.issues).not.toContain("sends_unrecorded");
+    expect(body.issues).not.toContain("sends_released_free");
+    expect(body.sends).toMatchObject({
+      unrecordedLast24h: 1,
+      releasedFreeBoostLast24h: 1,
+      unrecordedFreeBoostUnacked: 0,
+      releasedFreeBoostUnacked: 0,
+    });
   });
 
   it("CRITICAL sends_stuck_long (503) for anything unresolved > 2h", async () => {
@@ -234,6 +268,8 @@ describe("health route — integration", () => {
       releasedLast24h: 0,
       releasedFreeBoostLast24h: 0,
       unrecordedLast24h: 0,
+      releasedFreeBoostUnacked: 0,
+      unrecordedFreeBoostUnacked: 0,
     });
     expect(body.issues).not.toContain("sends_stuck");
   });
