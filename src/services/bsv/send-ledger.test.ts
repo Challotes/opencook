@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import {
   FINAL_RETENTION_MS,
+  FOREIGN_CONFLICT_COOLDOWN_MS,
   MAX_FINAL_ENTRIES,
   memoryStorage,
   outpointKey,
@@ -97,6 +98,29 @@ describe("SendLedger — add before broadcast + reservation", () => {
     ledger.add(entry(1));
     ledger.setState(tx(1), "rejected", { keepInputsReserved: true });
     expect(ledger.reservedOutpoints().has(outpointKey(tx(1001), 0))).toBe(true);
+  });
+});
+
+describe("SendLedger — blockingEntryForPost", () => {
+  it("returns the RECENT foreign-conflict loss, never a stale one listed earlier", () => {
+    const { ledger, advance } = setup();
+    ledger.add(entry(1, { postId: 9 }));
+    ledger.setState(tx(1), "rejected", { keepInputsReserved: true });
+    advance(FOREIGN_CONFLICT_COOLDOWN_MS + 1); // tx(1) is now stale
+    ledger.add(entry(2, { postId: 9 }));
+    ledger.setState(tx(2), "rejected", { keepInputsReserved: true });
+    expect(ledger.blockingEntryForPost(9)?.txid).toBe(tx(2));
+    advance(FOREIGN_CONFLICT_COOLDOWN_MS);
+    expect(ledger.blockingEntryForPost(9)).toBeUndefined();
+    expect(ledger.isPostBlocked(9)).toBe(false);
+  });
+
+  it("prefers an unresolved send over a cooldown loss", () => {
+    const { ledger } = setup();
+    ledger.add(entry(1, { postId: 9 }));
+    ledger.setState(tx(1), "rejected", { keepInputsReserved: true });
+    ledger.add(entry(2, { postId: 9, state: "held" }));
+    expect(ledger.blockingEntryForPost(9)?.txid).toBe(tx(2));
   });
 });
 

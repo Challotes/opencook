@@ -425,15 +425,18 @@ describe("client-boot + send ledger", () => {
     expect(ledger.get(r.txid as string)?.unrecorded).toBeFalsy();
     expect(cb.hasUnresolvedSends()).toBe(true);
 
-    // Other 4xx too.
-    confirmStatus = 404;
-    confirmBody = { error: "Post not found" };
-    await cb.resolvePendingSends();
-    expect(ledger.get(r.txid as string)?.state).toBe("live");
-
+    // Backed off: the next resolver pass does not re-POST yet.
+    confirmCalls = [];
     confirmStatus = 200;
     confirmBody = null;
     await cb.resolvePendingSends();
+    expect(confirmCalls).toHaveLength(0);
+    expect(ledger.get(r.txid as string)?.state).toBe("live");
+
+    // Once due, the SAME body is re-posted and recorded.
+    ledger.update(r.txid as string, { nextConfirmAt: Date.now() - 1 });
+    await cb.resolvePendingSends();
+    expect(confirmCalls).toEqual([{ txid: r.txid }]);
     expect(ledger.get(r.txid as string)?.state).toBe("confirmed");
     expect(ledger.get(r.txid as string)?.unrecorded).toBeFalsy();
   });
@@ -479,12 +482,15 @@ describe("client-boot + send ledger", () => {
       return { status: "error", code: "466", description: "Conflicting tx found" } as never;
     });
     const r = await cb.clientSideBoot(WIF, ADDR, 70, SHARES, PRICE);
-    expect(r).toMatchObject({ status: "pending", txid: siblingTxid });
     expect(vi.mocked(broadcastTx)).toHaveBeenCalledTimes(1); // no rebuild
     const ledger = sl.getSendLedger();
     const mine = ledger.all().find((e) => e.txid !== siblingTxid);
-    expect(mine?.state).toBe("rejected");
-    expect(mine?.note).toMatch(/own tx/);
+    // No sibling is live: ARC may call both sides a double spend, so THIS one
+    // may be the winner — it stays held (inputs reserved, post blocked).
+    expect(r).toMatchObject({ status: "pending", txid: mine?.txid });
+    expect(mine?.state).toBe("held");
+    expect(mine?.note).toMatch(/own unresolved tx/);
+    expect(ledger.reservedOutpoints().has(`${fundingOutpoint.txid}:0`)).toBe(true);
     // The sibling is NOT promoted to live without proof.
     expect(ledger.get(siblingTxid)?.state).toBe("held");
     expect(cb.hasUnresolvedSendForPost(70)).toBe(true);
@@ -503,5 +509,200 @@ describe("client-boot + send ledger", () => {
     const e = sl.getSendLedger().all()[0];
     expect(e.keepInputsReserved).toBe(true);
     expect(cb.hasUnresolvedSendForPost(71)).toBe(true);
+  });
+
+  // ── Review round 2 (2026-12-16) ─────────────────────────────
+
+  const OFFLINE_ARC = { status: "error", code: "500", description: "fetch failed" };
+  const CONFLICT_466 = { status: "error", code: "466", description: "Conflicting tx found" };
+
+  it("M1: an OFFLINE pass over >24h-old held + live entries releases/finalises nothing; the next online pass records both", async () => {
+    const { cb, sl } = await loadModules();
+    addFunding(50_000);
+    vi.mocked(broadcastTx).mockResolvedValue(ORPHAN as never);
+    const held = await cb.clientSideBoot(WIF, ADDR, 90, SHARES, PRICE);
+    expect(held.status).toBe("pending");
+    addFunding(30_000);
+    vi.mocked(broadcastTx).mockImplementation(
+      async (tx: Transaction) => (tx.id("hex") === held.txid ? ORPHAN : SUCCESS) as never
+    );
+    const live = await cb.clientSideBoot(WIF, ADDR, 91, SHARES, PRICE);
+    expect(live.status).toBe("success");
+    const ledger = sl.getSendLedger();
+    for (const t of [held.txid, live.txid]) {
+      ledger.update(t as string, { createdAt: Date.now() - TWO_DAYS });
+    }
+
+    // Offline: ARC unreachable (the SDK reports a thrown fetch as code "500")
+    // and the boot-confirm fetch throws.
+    vi.mocked(broadcastTx).mockResolvedValue(OFFLINE_ARC as never);
+    const online = globalThis.fetch;
+    globalThis.fetch = vi.fn(async () => {
+      throw new TypeError("Failed to fetch");
+    }) as typeof fetch;
+    await cb.resolvePendingSends();
+    expect(ledger.get(held.txid as string)?.state).toBe("held");
+    expect(ledger.get(live.txid as string)?.state).toBe("live");
+    expect(ledger.get(live.txid as string)?.unrecorded).toBeFalsy();
+
+    // Back online.
+    globalThis.fetch = online;
+    vi.mocked(broadcastTx).mockResolvedValue(SUCCESS as never);
+    await cb.resolvePendingSends();
+    for (const t of [held.txid, live.txid]) {
+      const e = ledger.get(t as string);
+      expect(e?.state).toBe("confirmed");
+      expect(e?.unrecorded).toBeFalsy();
+    }
+    expect(confirmCalls.map((c) => c.txid).sort()).toEqual([held.txid, live.txid].sort());
+  });
+
+  it("M1: 429/5xx confirm answers are not 'answered' — a >24h live entry stays live", async () => {
+    const { cb, sl } = await loadModules();
+    addFunding(50_000);
+    vi.mocked(broadcastTx).mockResolvedValue(SUCCESS as never);
+    const r = await cb.clientSideBoot(WIF, ADDR, 92, SHARES, PRICE);
+    const ledger = sl.getSendLedger();
+    ledger.update(r.txid as string, { createdAt: Date.now() - TWO_DAYS });
+    confirmStatus = 503;
+    confirmBody = { error: "Server wallet not configured" };
+    await cb.resolvePendingSends();
+    expect(confirmCalls).toHaveLength(1);
+    expect(ledger.get(r.txid as string)?.state).toBe("live");
+  });
+
+  for (const [status, body] of [
+    [400, { error: "rawTx does not match txid" }],
+    [401, { error: "Invalid signature" }],
+    [404, { error: "Post not found" }],
+    [422, { error: "Post is unsigned — cannot be booted" }],
+    [422, { error: "Transaction does not meet the minimum boot payout", code: "BOOT_UNDERPAID" }],
+  ] as const) {
+    it(`M2: a deterministic ${status}${"code" in body ? ` ${body.code}` : ""} confirm refusal is terminal — unrecorded, inputs stay reserved, no more POSTs`, async () => {
+      const { cb, sl } = await loadModules();
+      addFunding(50_000);
+      vi.mocked(broadcastTx).mockResolvedValue(SUCCESS as never);
+      const r = await cb.clientSideBoot(WIF, ADDR, 93, SHARES, PRICE);
+      confirmStatus = status;
+      confirmBody = { ...body };
+      expect(await cb.postBootConfirm(r.txid as string)).toBe("failed");
+      const ledger = sl.getSendLedger();
+      const e = ledger.get(r.txid as string);
+      expect(e?.state).toBe("confirmed");
+      expect(e?.unrecorded).toBe(true);
+      for (const i of e?.inputs ?? []) {
+        expect(ledger.reservedOutpoints().has(`${i.txid}:${i.vout}`)).toBe(true);
+      }
+      expect(cb.hasUnresolvedSends()).toBe(false);
+      confirmCalls = [];
+      await cb.resolvePendingSends();
+      expect(confirmCalls).toHaveLength(0);
+    });
+  }
+
+  it("M2: retryable confirm answers back off (60s doubling, capped at 30 min); a user nudge posts once anyway", async () => {
+    const { cb, sl } = await loadModules();
+    addFunding(50_000);
+    vi.mocked(broadcastTx).mockResolvedValue(SUCCESS as never);
+    const r = await cb.clientSideBoot(WIF, ADDR, 94, SHARES, PRICE);
+    const ledger = sl.getSendLedger();
+    const txid = r.txid as string;
+    confirmStatus = 202;
+    confirmBody = { status: "pending", code: "TX_PENDING" };
+
+    let t0 = Date.now();
+    expect(await cb.postBootConfirm(txid)).toBe("pending");
+    let next = ledger.get(txid)?.nextConfirmAt as number;
+    expect(next - t0).toBeGreaterThanOrEqual(cb.CONFIRM_BACKOFF_BASE_MS);
+    expect(next - t0).toBeLessThan(cb.CONFIRM_BACKOFF_BASE_MS + 1_000);
+
+    // Not due → the resolver skips it.
+    confirmCalls = [];
+    await cb.resolvePendingSends();
+    expect(confirmCalls).toHaveLength(0);
+
+    // Due → posted; the delay doubles.
+    ledger.update(txid, { nextConfirmAt: Date.now() - 1 });
+    t0 = Date.now();
+    await cb.resolvePendingSends();
+    expect(confirmCalls).toHaveLength(1);
+    next = ledger.get(txid)?.nextConfirmAt as number;
+    expect(next - t0).toBeGreaterThanOrEqual(2 * cb.CONFIRM_BACKOFF_BASE_MS);
+
+    // Capped.
+    ledger.update(txid, { confirmFailures: 20, nextConfirmAt: Date.now() - 1 });
+    t0 = Date.now();
+    await cb.resolvePendingSends();
+    next = ledger.get(txid)?.nextConfirmAt as number;
+    expect(next - t0).toBeLessThanOrEqual(cb.CONFIRM_BACKOFF_MAX_MS + 1_000);
+    expect(next - t0).toBeGreaterThanOrEqual(cb.CONFIRM_BACKOFF_MAX_MS);
+
+    // A user tap on THIS post ignores the backoff.
+    confirmCalls = [];
+    confirmStatus = 200;
+    confirmBody = null;
+    await cb.resolvePendingSends({ nudgePostId: 94 });
+    expect(confirmCalls).toEqual([{ txid }]);
+    expect(ledger.get(txid)?.state).toBe("confirmed");
+  });
+
+  /** Two held boosts (posts 80 / 81) spending the SAME coin, both with real signed bytes. */
+  async function twoHeldSiblings() {
+    const { cb, sl } = await loadModules();
+    const f = addFunding(50_000);
+    vi.mocked(broadcastTx).mockResolvedValue(ORPHAN as never);
+    const a = await cb.clientSideBoot(WIF, ADDR, 80, SHARES, PRICE);
+    const ledger = sl.getSendLedger();
+    // (a second tab that hadn't seen A yet) — free the coin so B selects it too.
+    ledger.setState(a.txid as string, "released");
+    await new Promise((r) => setTimeout(r, 5)); // distinct record ts → distinct txid
+    const b = await cb.clientSideBoot(WIF, ADDR, 81, SHARES, PRICE);
+    ledger.setState(a.txid as string, "held");
+    const coin = `${f.id("hex")}:0`;
+    expect(ledger.get(a.txid as string)?.inputs.map((i) => `${i.txid}:${i.vout}`)).toContain(coin);
+    expect(ledger.get(b.txid as string)?.inputs.map((i) => `${i.txid}:${i.vout}`)).toContain(coin);
+    expect(a.txid).not.toBe(b.txid);
+    return { cb, ledger, a: a.txid as string, b: b.txid as string, coin };
+  }
+
+  it("M4: two held siblings both called double-spends stay held; then the first to go live wins, the other is rejected, one record, never a rebuild", async () => {
+    const { cb, ledger, a, b, coin } = await twoHeldSiblings();
+    const sent = new Set<string>();
+    vi.mocked(broadcastTx).mockImplementation(async (tx: Transaction) => {
+      sent.add(tx.id("hex") as string);
+      return CONFLICT_466 as never;
+    });
+    await cb.resolvePendingSends();
+    expect(ledger.get(a)?.state).toBe("held");
+    expect(ledger.get(b)?.state).toBe("held");
+    expect(cb.hasUnresolvedSendForPost(80)).toBe(true);
+    expect(cb.hasUnresolvedSendForPost(81)).toBe(true);
+    expect(ledger.reservedOutpoints().has(coin)).toBe(true);
+
+    // ARC now says B is in the mempool; A is still a "double spend".
+    vi.mocked(broadcastTx).mockImplementation(async (tx: Transaction) => {
+      sent.add(tx.id("hex") as string);
+      return (tx.id("hex") === b ? SUCCESS : CONFLICT_466) as never;
+    });
+    confirmCalls = [];
+    await cb.resolvePendingSends();
+    await cb.resolvePendingSends();
+    expect(ledger.get(b)?.state).toBe("confirmed");
+    expect(ledger.get(a)?.state).toBe("rejected");
+    expect(confirmCalls).toEqual([{ txid: b }]);
+    expect(ledger.reservedOutpoints().has(coin)).toBe(true); // via the winner
+    expect([...sent].sort()).toEqual([a, b].sort()); // only the two signed txs, never a rebuild
+    expect(cb.hasUnresolvedSends()).toBe(false);
+  });
+
+  it("M4: held-vs-held siblings that never go live are both released by the 24h bound", async () => {
+    const { cb, ledger, a, b } = await twoHeldSiblings();
+    for (const t of [a, b]) ledger.update(t, { createdAt: Date.now() - TWO_DAYS });
+    vi.mocked(broadcastTx).mockResolvedValue(CONFLICT_466 as never);
+    await cb.resolvePendingSends();
+    expect(ledger.get(a)?.state).toBe("released");
+    expect(ledger.get(b)?.state).toBe("released");
+    expect(cb.hasUnresolvedSendForPost(80)).toBe(false);
+    expect(cb.hasUnresolvedSendForPost(81)).toBe(false);
   });
 });

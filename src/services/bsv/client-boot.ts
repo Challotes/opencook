@@ -424,6 +424,20 @@ async function sendWithOrphanResend(
   return c;
 }
 
+/**
+ * Did the network give a REAL answer about this tx? Anything but indeterminate
+ * is one; an indeterminate with a structured HTTP 4xx (other than 408/429) is
+ * one too — ARC answered about the tx (e.g. 460/462 forever for a tx whose
+ * parent vanished), and the 24h bound must still be able to free it. Offline /
+ * timeouts / 5xx (the SDK reports a thrown fetch as code "500") are not (M1).
+ */
+function networkAnswered(c: ClassifiedBroadcast): boolean {
+  if (c.outcome !== "indeterminate") return true;
+  const code = c.code.trim();
+  if (!/^4\d\d$/.test(code)) return false;
+  return code !== "408" && code !== "429";
+}
+
 type AppliedOutcome =
   | { kind: "live" }
   | { kind: "pending"; txid: string }
@@ -444,6 +458,17 @@ function applyOutcome(entry: SendEntry, c: ClassifiedBroadcast): AppliedOutcome 
       ledger.setState(entry.txid, entry.kind === "boot" ? "live" : "confirmed", {
         lastSentAt: now,
       });
+      // Our OTHER unresolved payments spending any of the same coins can never
+      // confirm now (held-vs-held siblings: the first to go live wins). Their
+      // inputs shared with this one stay reserved via this live entry.
+      for (const o of ledger.sharingInputs(entry.txid, entry.inputs)) {
+        if (o.state === "pending" || o.state === "held") {
+          ledger.setState(o.txid, "rejected", {
+            lastSentAt: now,
+            note: `conflict: lost to own tx ${entry.txid}`,
+          });
+        }
+      }
       for (const i of entry.inputs) _spent.add(utxoKey(i.txid, i.vout));
       while (_spent.size > 500) {
         const first = _spent.values().next().value;
@@ -487,18 +512,28 @@ function applyOutcome(entry: SendEntry, c: ClassifiedBroadcast): AppliedOutcome 
       }
       // ARC conflict bodies (466 / "conflict") often carry NO competingTxs. If
       // another of OUR payments spends any of the same coins, that payment is
-      // the competitor (two tabs, or a resend raced a rebuild) — follow it and
-      // never rebuild. Its state is NOT promoted to live (we have no proof it
-      // won); the resolver keeps re-sending it until the network answers.
+      // the competitor (two tabs, or a resend raced a rebuild) — never rebuild.
       const siblings = ledger.sharingInputs(entry.txid, entry.inputs);
       if (siblings.length > 0) {
-        const follow =
-          siblings.find((o) => o.state === "live" || o.state === "confirmed") ?? siblings[0];
-        ledger.setState(entry.txid, "rejected", {
+        const winner = siblings.find((o) => o.state === "live" || o.state === "confirmed");
+        if (winner) {
+          // A sibling is network-accepted → it won; this entry is the dead duplicate.
+          ledger.setState(entry.txid, "rejected", {
+            lastSentAt: now,
+            note: `conflict: shares inputs with own tx ${winner.txid}`,
+          });
+          return { kind: "pending", txid: winner.txid };
+        }
+        // Only pending/held siblings: ARC may call BOTH sides DOUBLE_SPEND until
+        // one mines, so THIS entry may be the winner. Stay held (inputs reserved,
+        // post blocked); the resolver re-sends both, the first to classify
+        // live/already_known wins and rejects the rest (live case above). Two
+        // siblings that never go live are both released by the 24h bound.
+        ledger.setState(entry.txid, "held", {
           lastSentAt: now,
-          note: `conflict: shares inputs with own tx ${follow.txid}`,
+          note: `conflict: shares inputs with own unresolved tx ${siblings[0].txid}`,
         });
-        return { kind: "pending", txid: follow.txid };
+        return { kind: "pending", txid: entry.txid };
       }
       // Spent by a tx we don't know (another device / wallet). The coin is gone:
       // keep it out of selection, do NOT rebuild automatically, and keep the
@@ -644,15 +679,9 @@ export async function clientSideBoot(
     }
     // Never build a second payment for a post that already has one in flight
     // (or that just lost a conflict to an unknown tx — cooldown).
-    if (getSendLedger().isPostBlocked(postId)) {
-      const existing =
-        getSendLedger()
-          .unresolved()
-          .find((e) => e.postId === postId) ??
-        getSendLedger()
-          .all()
-          .find((e) => e.postId === postId && e.state === "rejected" && e.keepInputsReserved);
-      return { status: "pending", txid: existing?.txid };
+    const blocking = getSendLedger().blockingEntryForPost(postId);
+    if (blocking) {
+      return { status: "pending", txid: blocking.txid };
     }
     return await _clientSideBootInner(
       wif,
@@ -1078,21 +1107,58 @@ export type ConfirmOutcome =
   | "pending"
   /** Server's re-broadcast saw a conflict (409 TX_CONFLICT) — NO rebuild; resolver retries. */
   | "conflict"
-  /** Transient (429 / 5xx / network) or any refusing 4xx — resolver retries the same body later. */
+  /** Transient (429 / 5xx / network) or an unrecognised 4xx — resolver retries the same body later (with backoff). */
   | "retry"
-  /** Entry was already finalised unrecorded (24h expiry). Never returned for a live entry. */
+  /**
+   * Finalised unrecorded: a deterministic server refusal (400 / 401 / 404 /
+   * 422 other than legacy TX_REJECTED — the same body can never succeed), or
+   * the 24h expiry. Inputs stay reserved (the coins were spent). Never rebuilt.
+   */
   | "failed"
   /** No stored confirm body for this txid. */
   | "missing";
 
-const _confirmInFlight = new Map<string, Promise<ConfirmOutcome>>();
+/** First confirm backoff step and its cap (doubles per unrecorded HTTP answer). */
+export const CONFIRM_BACKOFF_BASE_MS = 60_000;
+export const CONFIRM_BACKOFF_MAX_MS = 30 * 60_000;
+
+interface ConfirmAttempt {
+  outcome: ConfirmOutcome;
+  /**
+   * The server gave a REAL answer (any HTTP response except 429 / 5xx). Only
+   * then may the 24h expiry act on this entry — an offline pass must never
+   * finalise a recordable boost (M1).
+   */
+  answered: boolean;
+}
+
+/**
+ * Deterministic boot-confirm refusals: the stored, signed body can NEVER be
+ * accepted (bad body / format / rawTx, invalid signature, post not found,
+ * unsigned post, invalid creator pubkey, BOOT_UNDERPAID). 422 is decided by the
+ * route's STRUCTURED code: only the legacy `TX_REJECTED` (an old server's
+ * verdict on its own plain-hex re-broadcast) stays retryable.
+ */
+function isTerminalConfirmRefusal(status: number, code: string | undefined): boolean {
+  if (status === 400 || status === 401 || status === 404) return true;
+  if (status === 422) return code !== "TX_REJECTED";
+  return false;
+}
+
+const _confirmInFlight = new Map<string, Promise<ConfirmAttempt>>();
 
 /**
  * POST the STORED, pre-signed boot-confirm body for a live payment, exactly as
  * signed (idempotent — the server's txid replay guard answers 409 on repeats).
  * Single-flight per txid. Updates the ledger. Never rebuilds anything.
+ * Ignores the backoff (it is the caller's decision to post now: the boost just
+ * went live, or the resolver found it due).
  */
 export function postBootConfirm(txid: string): Promise<ConfirmOutcome> {
+  return _confirmOnce(txid).then((a) => a.outcome);
+}
+
+function _confirmOnce(txid: string): Promise<ConfirmAttempt> {
   const existing = _confirmInFlight.get(txid);
   if (existing) return existing;
   const p = _postBootConfirm(txid).finally(() => _confirmInFlight.delete(txid));
@@ -1100,11 +1166,13 @@ export function postBootConfirm(txid: string): Promise<ConfirmOutcome> {
   return p;
 }
 
-async function _postBootConfirm(txid: string): Promise<ConfirmOutcome> {
+async function _postBootConfirm(txid: string): Promise<ConfirmAttempt> {
   const ledger = getSendLedger();
   const entry = ledger.get(txid);
-  if (!entry?.confirm) return "missing";
-  if (entry.state === "confirmed") return entry.unrecorded ? "failed" : "recorded";
+  if (!entry?.confirm) return { outcome: "missing", answered: false };
+  if (entry.state === "confirmed") {
+    return { outcome: entry.unrecorded ? "failed" : "recorded", answered: true };
+  }
 
   let res: Response;
   try {
@@ -1114,40 +1182,54 @@ async function _postBootConfirm(txid: string): Promise<ConfirmOutcome> {
       body: JSON.stringify(entry.confirm),
     });
   } catch (e) {
+    // Offline: no server load, so no backoff — and not an answer (no expiry).
     console.warn("[postBootConfirm] network error — will retry same body later:", e);
-    return "retry";
+    return { outcome: "retry", answered: false };
   }
 
   const data = (await res.json().catch(() => ({}))) as { code?: string; error?: string };
+  const note =
+    `confirm ${res.status}${data.code ? ` ${data.code}` : ""}: ${data.error ?? ""}`.slice(0, 200);
+  /** Not recorded yet: keep the entry live, back off before the next POST. */
+  const backOff = (outcome: ConfirmOutcome, answered: boolean): ConfirmAttempt => {
+    const failures = (ledger.get(txid)?.confirmFailures ?? 0) + 1;
+    const delay = Math.min(CONFIRM_BACKOFF_BASE_MS * 2 ** (failures - 1), CONFIRM_BACKOFF_MAX_MS);
+    ledger.update(txid, { note, confirmFailures: failures, nextConfirmAt: Date.now() + delay });
+    return { outcome, answered };
+  };
+
   if (res.status === 200) {
     ledger.setState(txid, "confirmed");
-    return "recorded";
+    return { outcome: "recorded", answered: true };
   }
   if (res.status === 409) {
     if (data.code === "TX_CONFLICT") {
       console.error("[postBootConfirm] TX_CONFLICT — NOT rebuilding; will re-check later", data);
-      ledger.update(txid, { note: "confirm: TX_CONFLICT" });
-      return "conflict";
+      return backOff("conflict", true);
     }
     ledger.setState(txid, "confirmed");
-    return "recorded";
+    return { outcome: "recorded", answered: true };
   }
-  if (res.status === 202) return "pending";
-  if (res.status === 429 || res.status >= 500) return "retry";
+  if (res.status === 202) return backOff("pending", true);
+  if (res.status === 429 || res.status >= 500) return backOff("retry", false);
+  if (isTerminalConfirmRefusal(res.status, data.code)) {
+    // The same signed body can never be accepted, so re-posting only burns the
+    // rate limit (and an ARC call each). Finalise unrecorded; the inputs STAY
+    // reserved (confirmed) — the coins were spent. Never rebuilt.
+    console.error(
+      "[postBootConfirm] confirm refused permanently — not retrying:",
+      res.status,
+      data
+    );
+    ledger.setState(txid, "confirmed", { unrecorded: true, note });
+    return { outcome: "failed", answered: true };
+  }
   // Any other 4xx (incl. a legacy 422 TX_REJECTED): this entry is LIVE — the
-  // client saw the network accept it — so the money has moved. A server-side
-  // refusal can be wrong about that (its re-broadcast is plain hex and ARC may
-  // answer 460/401/404 for a live tx), and finalising here is "paid but never
-  // recorded". Keep the entry live and keep re-posting the SAME body; the 24h
-  // ledger expiry (after a final attempt) is the only thing that finalises it.
+  // client saw the network accept it — so the money has moved. Keep the entry
+  // live and keep re-posting the SAME body (with backoff); the 24h ledger
+  // expiry (after a final answered attempt) finalises it.
   console.warn("[postBootConfirm] confirm refused — will retry same body later:", res.status, data);
-  ledger.update(txid, {
-    note: `confirm ${res.status}${data.code ? ` ${data.code}` : ""}: ${data.error ?? ""}`.slice(
-      0,
-      200
-    ),
-  });
-  return "retry";
+  return backOff("retry", true);
 }
 
 // ── Pending-send resolver ─────────────────────────────────────
@@ -1166,14 +1248,27 @@ async function _postBootConfirm(txid: string): Promise<ConfirmOutcome> {
  * `Transaction.fromHexEF(ef)` round-trips to the same txid and re-serializes to
  * the same EF when the SDK's ARC broadcaster calls `toHexEF()`.
  */
-async function _resolveInner(): Promise<{ unresolved: number }> {
+async function _resolveInner(nudgePostId?: number): Promise<{ unresolved: number }> {
   const ledger = getSendLedger();
   ledger.prune();
 
-  /** txids re-sent / confirm-attempted (or unsendable) in THIS pass. */
+  /**
+   * txids the NETWORK actually answered about in THIS pass (or unsendable).
+   * Only these may expire: an offline pass (fetch throwing, ARC unreachable,
+   * 429/5xx) must not release a held entry or write off a live one (M1).
+   */
   const attempted = new Set<string>();
   /** txids whose stored confirm body was POSTed in THIS pass. */
   const confirmTried = new Set<string>();
+
+  /** Confirm POST, honouring the per-entry backoff unless the user nudged this post. */
+  const confirmIfDue = async (e: SendEntry) => {
+    confirmTried.add(e.txid);
+    const due = !e.nextConfirmAt || Date.now() >= e.nextConfirmAt;
+    if (!due && e.postId !== nudgePostId) return;
+    const a = await _confirmOnce(e.txid);
+    if (a.answered) attempted.add(e.txid);
+  };
 
   const { Transaction } = await getBsvSdk();
   for (const entry of ledger.unresolved()) {
@@ -1192,15 +1287,13 @@ async function _resolveInner(): Promise<{ unresolved: number }> {
         continue;
       }
       const classified = await sendOnce(tx);
-      attempted.add(e.txid);
+      if (networkAnswered(classified)) attempted.add(e.txid);
       applyOutcome(e, classified);
     }
 
     const now = ledger.get(e.txid);
     if (now?.state === "live" && now.kind === "boot" && now.confirm) {
-      attempted.add(now.txid);
-      confirmTried.add(now.txid);
-      await postBootConfirm(now.txid);
+      await confirmIfDue(now);
     } else if (now?.state === "live") {
       // Live without a confirm body: nothing to record; nothing more to try.
       attempted.add(now.txid);
@@ -1210,9 +1303,7 @@ async function _resolveInner(): Promise<{ unresolved: number }> {
   // every live boost gets at least one confirm POST before it can expire.
   for (const e of ledger.unresolved()) {
     if (e.state === "live" && e.kind === "boot" && e.confirm && !confirmTried.has(e.txid)) {
-      attempted.add(e.txid);
-      confirmTried.add(e.txid);
-      await postBootConfirm(e.txid);
+      await confirmIfDue(e);
     }
   }
   // 24h hard bound — AFTER the final re-send / confirm, attempted entries only.
@@ -1230,12 +1321,15 @@ let _resolving: Promise<{ unresolved: number }> | null = null;
  * Run on app load, before each boost (inside clientSideBoot), and every ~60s
  * while anything is unresolved (see BootContext).
  */
-export function resolvePendingSends(): Promise<{ unresolved: number }> {
+export function resolvePendingSends(opts?: {
+  /** User tapped this post: post its confirm now even if backoff says wait. */
+  nudgePostId?: number;
+}): Promise<{ unresolved: number }> {
   if (_resolving) return _resolving;
   _resolving = (async () => {
     const release = await acquireTxMutex();
     try {
-      return await _resolveInner();
+      return await _resolveInner(opts?.nudgePostId);
     } catch (e) {
       console.warn("[resolvePendingSends] failed:", e);
       return { unresolved: hasUnresolvedSends() ? 1 : 0 };

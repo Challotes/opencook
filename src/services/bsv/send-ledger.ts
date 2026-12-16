@@ -70,6 +70,14 @@ export interface SendEntry {
   keepInputsReserved?: boolean;
   /** live entry whose confirm could not be recorded (terminal 4xx / 24h). */
   unrecorded?: boolean;
+  /**
+   * Confirm backoff: the resolver does not re-POST boot-confirm before this
+   * time (ms). Doubles from 60s to 30 min per unrecorded HTTP answer, so a
+   * stuck entry costs a few POSTs an hour, not a few a minute.
+   */
+  nextConfirmAt?: number;
+  /** Consecutive confirm POSTs answered without recording (drives the backoff). */
+  confirmFailures?: number;
   note?: string;
 }
 
@@ -332,14 +340,27 @@ export class SendLedger {
    * (FOREIGN_CONFLICT_COOLDOWN_MS).
    */
   isPostBlocked(postId: number): boolean {
+    return this.blockingEntryForPost(postId) !== undefined;
+  }
+
+  /**
+   * The entry that blocks this post (see isPostBlocked): an unresolved send if
+   * any, else the most recent foreign-conflict loss still inside its cooldown.
+   * Never a stale entry — the caller reports this txid as "the boost in flight".
+   */
+  blockingEntryForPost(postId: number): SendEntry | undefined {
     const t = this.now();
-    return this.all().some(
-      (e) =>
-        e.postId === postId &&
-        (isUnresolved(e) ||
-          (e.state === "rejected" &&
-            e.keepInputsReserved === true &&
-            t - e.lastSentAt < FOREIGN_CONFLICT_COOLDOWN_MS))
+    const forPost = this.all()
+      .filter((e) => e.postId === postId)
+      .sort((a, b) => b.lastSentAt - a.lastSentAt);
+    return (
+      forPost.find(isUnresolved) ??
+      forPost.find(
+        (e) =>
+          e.state === "rejected" &&
+          e.keepInputsReserved === true &&
+          t - e.lastSentAt < FOREIGN_CONFLICT_COOLDOWN_MS
+      )
     );
   }
 

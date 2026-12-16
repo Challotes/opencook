@@ -83,7 +83,8 @@ export function useBoot(opts: UseBootOptions = {}) {
       // in the send ledger. Don't build another payment for it (that is exactly
       // the "tap to retry" double-pay of 2026-12-15) — nudge the resolver instead.
       if (hasUnresolvedSendForPost(postId)) {
-        void resolvePendingSends();
+        // An explicit tap may post this boost's confirm now, ignoring its backoff once.
+        void resolvePendingSends({ nudgePostId: postId });
         noticeBoot(BOOST_CONFIRMING);
         return { success: false, pending: true };
       }
