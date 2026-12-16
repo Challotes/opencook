@@ -19,12 +19,14 @@
  *                  258, 466, "conflict"). Carries `competingTxs` so the caller
  *                  can tell "the competitor is our own earlier payment" apart
  *                  from "spent elsewhere".
- *   rejected       Definitive: this tx can never be accepted (MALFORMED,
- *                  INVALID, REJECTED, fee too low 465, other 46x validation,
- *                  other 4xx client errors). Its inputs may be released.
+ *   rejected       Definitive: this tx can never be accepted. ALLOW-LIST ONLY
+ *                  (REJECT_STATUSES + REJECT_CODES below) — releasing coins on
+ *                  a guess is how a live payment gets rebuilt. Its inputs may
+ *                  be released.
  *   indeterminate  We don't know (thrown network error, timeout, 5xx, 429,
- *                  "missing inputs", anything unrecognised). Treat like held:
- *                  re-send the same bytes, never rebuild, never release early.
+ *                  460, 462 "missing inputs", any 4xx NOT on the allow-list,
+ *                  anything unrecognised). Treat like held: re-send the same
+ *                  bytes, never rebuild, never release early.
  *
  * Precedence (deliberate): held → live → conflict → already_known → missing
  * inputs (indeterminate) → rejected → indeterminate. "held" is checked BEFORE
@@ -58,11 +60,29 @@ export interface ClassifiedBroadcast {
   description: string;
 }
 
-/** ARC txStatus values that are definitive rejections (never acceptable). */
+/** ARC txStatus (or bare description) values that are definitive rejections. */
 const REJECT_STATUSES = new Set(["MALFORMED", "INVALID", "REJECTED"]);
 
-/** 4xx codes that are NOT definitive about the tx itself (retry with same bytes). */
-const NON_DEFINITIVE_4XX = new Set([408, 409, 425, 429]);
+/**
+ * ARC structured error codes that are DEFINITIVE about the tx bytes themselves
+ * (ARC api spec, bitcoin-sv/arc `arc.yaml` — not vendored in this repo; the
+ * vendored @bsv/sdk swagger only documents 400/401/409/422/429/500):
+ *   461 unlocking scripts invalid · 463 malformed · 464 invalid outputs ·
+ *   465 fee too low · 467 mined ancestors not found · 468 invalid BUMPs ·
+ *   469 merkle-root validation failed · 471–474 cumulative-fee / policy
+ *   validation failures.
+ * Deliberately NOT here (→ indeterminate):
+ *   460 "not extended format" — a property of how WE sent it (e.g. the server
+ *       re-broadcasts plain hex), not of the tx; the same tx can be live.
+ *   462 "inputs non-existent or spent" — ambiguous: a parent ARC hasn't seen
+ *       yet (exactly the orphan case) looks identical to a spent input. It is
+ *       NOT mapped to `conflict`: a conflict releases nothing but does flip the
+ *       entry to rejected, and the competitor is unknown; re-sending the same
+ *       bytes resolves it either way (live/already_known or a real 466/258).
+ *   400/401/403/404/408/409/413/425/429 — transport/auth/policy answers about
+ *       the REQUEST, not proof the tx can never be accepted.
+ */
+const REJECT_CODES = new Set([461, 463, 464, 465, 467, 468, 469, 471, 472, 473, 474]);
 
 function str(v: unknown): string {
   if (typeof v === "string") return v;
@@ -166,18 +186,23 @@ export function classifyBroadcast(result: unknown): ClassifiedBroadcast {
     return { outcome: "indeterminate", ...base };
   }
 
-  // 6. REJECTED — definitive validation failures.
-  if (REJECT_STATUSES.has(codeU) || REJECT_STATUSES.has(txStatus)) {
+  // 6. REJECTED — allow-list ONLY (see REJECT_CODES). Exact matches on
+  //    structured fields; the description only counts when it IS the status word.
+  const descU = description.trim().toUpperCase();
+  if (
+    REJECT_STATUSES.has(codeU) ||
+    REJECT_STATUSES.has(txStatus) ||
+    REJECT_STATUSES.has(descU)
+  ) {
     return { outcome: "rejected", ...base };
   }
   const httpish = structuredStatusNumber(code, moreStatus);
-  if (httpish !== null) {
-    if (httpish >= 400 && httpish < 500 && !NON_DEFINITIVE_4XX.has(httpish)) {
-      return { outcome: "rejected", ...base };
-    }
+  if (httpish !== null && REJECT_CODES.has(httpish)) {
+    return { outcome: "rejected", ...base };
   }
 
-  // 7. Everything else (5xx, timeouts, 429, MINED_IN_STALE_BLOCK, unknown) → indeterminate.
+  // 7. Everything else (5xx, timeouts, 460, 462, other 4xx, MINED_IN_STALE_BLOCK,
+  //    unknown) → indeterminate: re-send the same bytes, never release early.
   return { outcome: "indeterminate", ...base };
 }
 

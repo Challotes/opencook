@@ -170,14 +170,75 @@ describe("classifyBroadcast — rejected", () => {
     ).toBe("rejected");
   });
 
-  it.each(["460", "461", "463", "464", "467", "400", "422"])("4xx/46x %s → rejected", (code) => {
+  it.each([
+    "461",
+    "463",
+    "464",
+    "465",
+    "467",
+    "468",
+    "469",
+    "471",
+    "472",
+    "473",
+    "474",
+  ])("allow-listed ARC code %s → rejected", (code) => {
     expect(classifyBroadcast({ status: "error", code, description: "Unknown error" }).outcome).toBe(
       "rejected"
     );
   });
 
-  it.each(["408", "409", "429"])("non-definitive 4xx %s → indeterminate", (code) => {
-    expect(classifyBroadcast({ status: "error", code }).outcome).toBe("indeterminate");
+  it("allow-listed code in more.status (raw ARC body) → rejected", () => {
+    expect(
+      classifyBroadcast({ status: "error", code: "ERR", more: { status: 465, detail: "fee" } })
+        .outcome
+    ).toBe("rejected");
+  });
+
+  it.each(["REJECTED", "INVALID", "MALFORMED"])("description %s → rejected", (d) => {
+    expect(classifyBroadcast({ status: "error", code: "ERR_X", description: d }).outcome).toBe(
+      "rejected"
+    );
+  });
+});
+
+describe("classifyBroadcast — non-allow-listed 4xx are indeterminate (M3)", () => {
+  it.each([
+    "460",
+    "400",
+    "401",
+    "403",
+    "404",
+    "408",
+    "409",
+    "413",
+    "422",
+    "425",
+    "429",
+  ])("4xx %s → indeterminate (never releases coins)", (code) => {
+    const c = classifyBroadcast({ status: "error", code, description: "Unknown error" });
+    expect(c.outcome).toBe("indeterminate");
+    expect(isNetworkAccepted(c)).toBe(false);
+  });
+
+  it("460 'not extended format' (server plain-hex re-broadcast) → indeterminate", () => {
+    expect(
+      classifyBroadcast({
+        status: "error",
+        code: "460",
+        description: "Transaction is not in extended format",
+      }).outcome
+    ).toBe("indeterminate");
+  });
+
+  it("462 inputs non-existent or spent → indeterminate, not conflict", () => {
+    expect(
+      classifyBroadcast({
+        status: "error",
+        code: "462",
+        description: "Transaction is invalid because the inputs are non-existent or spent",
+      }).outcome
+    ).toBe("indeterminate");
   });
 });
 
