@@ -2,6 +2,14 @@
 
 > Short summaries of each working session. AI agents: add an entry before ending any significant session.
 
+## 2026-12-16 — Stale-deploy refresh (branch `fix/stale-page-refresh`)
+
+- **Category:** client fix + UX. Owner-approved. **Not pushed.**
+- **Problem:** after a deploy an open tab keeps the old bundle; `useBoot` swallowed the stale-server-action error as "Boot failed, tap to retry." (unfixable by retrying).
+- **Done:** shared `src/lib/stale-deploy.ts` (detector now also matches `UnrecognizedActionError` / "was not found on the server"; loop-guarded reload; version compare; draft save/restore), `src/hooks/useSkewReload.ts`, applied in `useBoot`, `PostForm` (draft kept), Feed older/forward/oldest loaders (previously unhandled rejections). `error.tsx` uses the helper. `/api/posts` returns `version`; `NewVersionBar` shows when it differs from the bundle's id (`next.config.ts` `env.NEXT_PUBLIC_BUILD_ID`).
+- **Ruled out:** auto-reload on the poll (could wipe typing/reading); Next's own buildId (not available in the client bundle).
+- **Next:** owner review; after the first deploy that contains this, the NEXT deploy is the first one it can help with (old bundles lack the handling).
+
 ## 2026-12-16 — Fork batch D, R1: PBKDF2 read-both (branch `feat/pbkdf2-read-both`)
 
 - **Category:** security (staged KDF upgrade, read side only) + tests. Built in a separate worktree with no real keys. **Not pushed.**

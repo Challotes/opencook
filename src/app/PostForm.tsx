@@ -4,8 +4,15 @@ import { useCallback, useEffect, useRef, useState, useTransition } from "react";
 import { InstallBookmark } from "@/components/InstallBookmark";
 import { PermanenceGate } from "@/components/PermanenceGate";
 import { useIdentityContext } from "@/contexts/IdentityContext";
+import { useSkewReload } from "@/hooks/useSkewReload";
 import { useVoiceToText } from "@/hooks/useVoiceToText";
 import { MAX_POST_LENGTH, normalizePostContent } from "@/lib/post-content";
+import {
+  BEFORE_RELOAD_EVENT,
+  isLikelySkewError,
+  saveSkewDraft,
+  takeSkewDraft,
+} from "@/lib/stale-deploy";
 import { AgentChat } from "./AgentChat";
 import { createPost } from "./actions";
 
@@ -32,6 +39,7 @@ export function PostForm({
   const [justPosted, setJustPosted] = useState(false);
   const [resumeNudge, setResumeNudge] = useState(false);
   const { identity, needsUnlock, sign, requireIdentity } = useIdentityContext();
+  const handleSkew = useSkewReload();
   // Set when the user tries to submit while locked — drives a focus + amber
   // border pulse once identity arrives, so the user knows their draft is
   // waiting and can hit Enter to send.
@@ -71,6 +79,30 @@ export function PostForm({
     toggle: toggleMic,
     dismissError: dismissMicError,
   } = useVoiceToText(handleTranscript);
+
+  // Restore a draft saved just before a stale-deploy reload (see performSubmit).
+  // Reuses handleTranscript's append + native-input-event path so the send button
+  // and counter pick it up.
+  // Only into an EMPTY box (never append to what the user typed since), only for
+  // the same identity, and only once the identity is known.
+  const address = identity?.address;
+  useEffect(() => {
+    if (!address) return;
+    const draft = takeSkewDraft(address);
+    if (draft && !textareaRef.current?.value) handleTranscript(draft);
+  }, [address, handleTranscript]);
+  const addressRef = useRef(address);
+  addressRef.current = address;
+
+  // The "new version" bar is about to reload: keep any half-typed post.
+  useEffect(() => {
+    const save = () => {
+      const text = normalizePostContent(textareaRef.current?.value ?? "");
+      if (text) saveSkewDraft(text, addressRef.current, false);
+    };
+    window.addEventListener(BEFORE_RELOAD_EVENT, save);
+    return () => window.removeEventListener(BEFORE_RELOAD_EVENT, save);
+  }, []);
 
   // Refocus textarea after post completes
   const wasPendingRef = useRef(false);
@@ -116,13 +148,30 @@ export function PostForm({
           formData.set("signature", sig.signature);
           formData.set("pubkey", sig.pubkey);
         }
-        const result = await createPost(formData);
-        if (!result.ok) {
-          onPostRejected?.(tempId, result.reason);
+        try {
+          const result = await createPost(formData);
+          if (!result.ok) {
+            onPostRejected?.(tempId, result.reason);
+          }
+        } catch (err) {
+          // Stale bundle: the createPost action no longer exists on the server, so
+          // nothing was posted. Keep the user's text across the reload, drop the
+          // optimistic row, and refresh. If the loop guard blocks the reload, put
+          // the text back in the box instead.
+          if (!isLikelySkewError(err)) throw err;
+          onPostRejected?.(tempId);
+          // The listener on BEFORE_RELOAD_EVENT only sees the (now empty) box, so
+          // save this post explicitly; if the reload is blocked, put it back
+          // (only into an empty box).
+          saveSkewDraft(content, currentIdentity.address);
+          if (!handleSkew(err)) {
+            takeSkewDraft(currentIdentity.address);
+            if (!textareaRef.current?.value) handleTranscript(content);
+          }
         }
       });
     },
-    [onPostCreated, onPostRejected, sign]
+    [onPostCreated, onPostRejected, sign, handleSkew, handleTranscript]
   );
 
   function submitForm(): void {
