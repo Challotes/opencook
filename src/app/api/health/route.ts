@@ -107,6 +107,11 @@ async function buildSnapshot(): Promise<HealthSnapshot> {
   if (backlogHigh) issues.push("anchor_backlog_high");
   if (ceilingReached) issues.push("daily_spend_ceiling_reached");
   if (!addressConfigured) issues.push("no_server_wif");
+  // CRITICAL: db.ts opens a throwaway in-memory DB when NEXT_PHASE is the build
+  // phase. Serving requests with that set means NEXT_PHASE was mis-set at
+  // runtime and every boost/grant/payout would vanish on restart.
+  const dbInMemory = process.env.NEXT_PHASE === "phase-production-build";
+  if (dbInMemory) issues.push("db_in_memory");
   if (!balanceReadOk) issues.push("balance_read_failed"); // non-critical (WoC blip)
   // Non-critical: a server payment has been unresolved > 15 min, or live but
   // unrecorded > 5 min. Usually clears itself (orphan parent confirms, next
@@ -133,6 +138,7 @@ async function buildSnapshot(): Promise<HealthSnapshot> {
   // page the operator on every upstream blip. A truly-down server returns no
   // response at all, which the external monitor catches anyway.
   const critical =
+    dbInMemory ||
     low ||
     spendDisabled ||
     backlogHigh ||

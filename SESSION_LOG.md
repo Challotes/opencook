@@ -2,6 +2,13 @@
 
 > Short summaries of each working session. AI agents: add an entry before ending any significant session.
 
+## 2026-12-16 — Build fix: in-memory DB during `next build` (branch `fix/build-db-race`)
+
+- **Bug fix (deploy).** The Railway build of b937541 failed: `next build`'s parallel page-data workers raced on schema init against one file ("database is locked") despite busy_timeout. `src/lib/db.ts` now opens `:memory:` when `NEXT_PHASE === "phase-production-build"` (set by Next only in the build process and its workers, never by `next start`). The build needs no real data (Railway's build has no volume; the ISR home page refetches within 10s).
+- **Fail-safe.** `/api/health` raises a CRITICAL `db_in_memory` (503) if that phase flag is ever set while serving; `db.ts` logs a warning during the build. Test added.
+- Verified: a build with a probe DATABASE_PATH never created the file (63 workers); `next start` used it. Auditor: SHIP.
+- Deferred from the health-fix audit: L1 (opportunistic callers skip when the wallet mutex is busy), L2 (test reset seams for process-global state).
+
 ## 2026-12-16 — Health reporting fixes after the Batch C deploy (branch `fix/health-balance-spend`)
 
 - **Category:** observability bug fixes + one in-process state fix. **Not yet pushed.**

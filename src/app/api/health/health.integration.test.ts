@@ -288,6 +288,21 @@ describe("health route — integration", () => {
     expect(body.wallet.spendDisabled).toBe(true);
   });
 
+  it("CRITICAL db_in_memory (503) if the build-phase flag is set while serving", async () => {
+    const prev = process.env.NEXT_PHASE;
+    process.env.NEXT_PHASE = "phase-production-build";
+    try {
+      const { GET } = await import("./route");
+      const res = await GET(makeRequest(nextIp()));
+      const body = await res.json();
+      expect(res.status).toBe(503);
+      expect(body.issues).toContain("db_in_memory");
+    } finally {
+      if (prev === undefined) delete process.env.NEXT_PHASE;
+      else process.env.NEXT_PHASE = prev;
+    }
+  });
+
   it("reports no_server_wif and 503 when getServerAddress returns null", async () => {
     const { GET } = await import("./route");
     const walletMod = await import("@/services/bsv/wallet");
