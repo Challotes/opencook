@@ -377,7 +377,11 @@ export function recordFreeBoot(
       console.error(
         `[OpenCook ALERT] free boost ${txid} is live but its stored meta is unreadable — marked unrecorded`
       );
-      ledger.core.setState(txid, "confirmed", { unrecorded: true, note: "meta unreadable" });
+      ledger.core.setState(txid, "confirmed", {
+        unrecorded: true,
+        lastSentAt: Date.now(),
+        note: "meta unreadable",
+      });
       return false;
     }
 

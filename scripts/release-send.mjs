@@ -118,6 +118,8 @@ function main(argv) {
   let db;
   try {
     db = new Database(file, { readonly: !apply, fileMustExist: true });
+    // The app may hold the write lock briefly — wait instead of failing.
+    db.pragma("busy_timeout = 5000");
   } catch (e) {
     console.error(`cannot open ${file}: ${e instanceof Error ? e.message : String(e)}`);
     return 1;

@@ -147,7 +147,7 @@ export async function resolveServerSends(db: DB = defaultDb): Promise<ResolveRep
       console.error(
         `[OpenCook ALERT] free boost ${txid} (post ${e.postId}) ${
           e.state === "released"
-            ? "never went live within 24h — released (not recorded, grant not refunded)"
+            ? "was not confirmed live within 24h — released (not recorded, grant not refunded)"
             : "went live but could not be recorded within 24h"
         }`
       );

@@ -143,6 +143,20 @@ export function applyOutcome(
 ): AppliedOutcome {
   const now = (hooks.now ?? Date.now)();
   const acceptedState = (e: SendEntry) => (hooks.needsRecord(e) ? "live" : "confirmed");
+  // No backwards state moves (audit F2). Re-read the entry: an answer that
+  // arrives after the entry is already network-accepted (a stale resend
+  // answer, another tab or process that got there first) must never release
+  // its inputs or demote it. Confirmed is final; a live entry only stays live.
+  // Single-tab browser flows never hit this: they only apply outcomes to
+  // entries they just wrote or just re-read as pending/held.
+  const current = ledger.get(entry.txid);
+  if (
+    current &&
+    (current.state === "confirmed" ||
+      (current.state === "live" && c.outcome !== "live" && c.outcome !== "already_known"))
+  ) {
+    return { kind: "live" };
+  }
   switch (c.outcome) {
     case "live":
     case "already_known": {

@@ -296,6 +296,7 @@ export class ServerLedger {
       .prepare(
         `DELETE FROM server_sends
          WHERE state IN ('confirmed','rejected','released')
+           AND unrecorded = 0
            AND MAX(created_at, last_sent_at) < ?`
       )
       .run(this.now() - SERVER_RETENTION_MS);
@@ -309,7 +310,9 @@ export class ServerLedger {
     liveUnrecorded: number;
     oldestUnresolvedSec: number;
     stuck: boolean;
+    stuckLong: boolean;
     releasedLast24h: number;
+    releasedFreeBoostLast24h: number;
     unrecordedLast24h: number;
   } {
     const t = this.now();
@@ -325,12 +328,18 @@ export class ServerLedger {
       .prepare(
         `SELECT
            SUM(CASE WHEN state = 'released' THEN 1 ELSE 0 END) AS released,
+           SUM(CASE WHEN state = 'released' AND kind = 'free_boot' THEN 1 ELSE 0 END) AS released_free,
            SUM(CASE WHEN unrecorded = 1 THEN 1 ELSE 0 END) AS unrecorded
          FROM server_sends WHERE last_sent_at >= ? AND state IN ('released','confirmed')`
       )
-      .get(t - SEND_EXPIRY_MS) as { released: number | null; unrecorded: number | null };
+      .get(t - SEND_EXPIRY_MS) as {
+      released: number | null;
+      released_free: number | null;
+      unrecorded: number | null;
+    };
     const STUCK_UNSENT_MS = 15 * 60_000;
     const STUCK_UNRECORDED_MS = 5 * 60_000;
+    const STUCK_LONG_MS = 2 * 60 * 60_000;
     const unsentOldest = Math.min(get("pending")?.oldest ?? t, get("held")?.oldest ?? t);
     const liveOldest = get("live")?.oldest ?? t;
     return {
@@ -339,7 +348,9 @@ export class ServerLedger {
       liveUnrecorded: get("live")?.n ?? 0,
       oldestUnresolvedSec: Math.max(0, Math.floor((t - oldest) / 1000)),
       stuck: t - unsentOldest > STUCK_UNSENT_MS || t - liveOldest > STUCK_UNRECORDED_MS,
+      stuckLong: t - oldest > STUCK_LONG_MS,
       releasedLast24h: finals.released ?? 0,
+      releasedFreeBoostLast24h: finals.released_free ?? 0,
       unrecordedLast24h: finals.unrecorded ?? 0,
     };
   }

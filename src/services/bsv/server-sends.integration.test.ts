@@ -432,6 +432,20 @@ describe("resolver policy", () => {
     expect(count("SELECT COUNT(*) AS c FROM bootboard")).toBe(0); // never recorded
   });
 
+  it("H2 at the resolver: a timeout (non-answer), then a resend answered 465 → stays held, inputs reserved", async () => {
+    const coin = addFunding(50_000);
+    const postId = insertPost();
+    broadcastTx.mockImplementationOnce(() => new Promise(() => {})); // timeout
+    const r = await executeBoot(db, postId, BOOSTER, "anon_boost");
+    expect(ledger().get(r.txid as string)?.hadNonAnswer).toBe(true);
+
+    broadcastTx.mockResolvedValue({ status: "error", code: "465", description: "fee too low" });
+    await resolveServerSends(db);
+
+    expect(ledger().get(r.txid as string)?.state).toBe("held");
+    expect(ledger().reservedOutpoints().has(`${coin}:0`)).toBe(true);
+  });
+
   it("restart (new module instance, new connection, same DB file) keeps reservations and the 0-conf chain", async () => {
     const file = path.join(os.tmpdir(), `oc-restart-${Date.now()}-${Math.random()}.db`);
     const c1 = new Database(file);

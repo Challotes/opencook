@@ -101,6 +101,44 @@ describe("applyOutcome — needsRecord at BOTH accept points (H1)", () => {
   });
 });
 
+describe("applyOutcome — no backwards state moves (audit F2)", () => {
+  for (const hooks of [SERVER, BROWSER]) {
+    const kind = hooks === SERVER ? "free_boot" : "boot";
+    it(`${kind}: confirmed + a stale indeterminate answer → stays confirmed`, () => {
+      const l = ledgerWith(entry(hex("a"), { kind, state: "confirmed" }));
+      const r = applyOutcome(l, entry(hex("a"), { kind }), c("indeterminate"), hooks);
+      expect(r).toEqual({ kind: "live" });
+      expect(l.get(hex("a"))?.state).toBe("confirmed");
+    });
+
+    it(`${kind}: confirmed + a stale 461 → stays confirmed, inputs still reserved`, () => {
+      const l = ledgerWith(entry(hex("a"), { kind, state: "confirmed" }));
+      applyOutcome(
+        l,
+        entry(hex("a"), { kind }),
+        c("rejected", { code: "461", byteIntrinsic: true }),
+        hooks
+      );
+      expect(l.get(hex("a"))?.state).toBe("confirmed");
+      expect(l.reservedOutpoints().has(`${hex("f")}:0`)).toBe(true);
+    });
+
+    it(`${kind}: confirmed + a stale live answer → not demoted to live (no re-record)`, () => {
+      const l = ledgerWith(entry(hex("a"), { kind, state: "confirmed" }));
+      applyOutcome(l, entry(hex("a"), { kind }), c("live"), hooks);
+      expect(l.get(hex("a"))?.state).toBe("confirmed");
+    });
+  }
+
+  it("live + a stale foreign conflict → stays live, inputs not flagged", () => {
+    const l = ledgerWith(entry(hex("a"), { state: "live" }));
+    applyOutcome(l, entry(hex("a")), c("conflict", { competingTxs: [hex("9")] }), SERVER);
+    const e = l.get(hex("a"));
+    expect(e?.state).toBe("live");
+    expect(e?.keepInputsReserved).toBeUndefined();
+  });
+});
+
 describe("sendOnce / networkAnswered", () => {
   it("a broadcast slower than timeoutMs → indeterminate, not an answer", async () => {
     broadcastTx.mockImplementationOnce(() => new Promise(() => {}));

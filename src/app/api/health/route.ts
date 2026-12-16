@@ -50,7 +50,9 @@ interface HealthSnapshot {
     liveUnrecorded: number;
     oldestUnresolvedSec: number;
     stuck: boolean;
+    stuckLong: boolean;
     releasedLast24h: number;
+    releasedFreeBoostLast24h: number;
     unrecordedLast24h: number;
   };
   dailySpend: {
@@ -108,12 +110,30 @@ async function buildSnapshot(): Promise<HealthSnapshot> {
   // unrecorded > 5 min. Usually clears itself (orphan parent confirms, next
   // block); persistent → see the runbook (LAUNCH_CHECKLIST "Server send ledger").
   if (sends.stuck) issues.push("sends_stuck");
+  // CRITICAL (page the operator, audit F1): a payment that went live but could
+  // not be recorded (contributors paid, no Bootboard/payout record), a free
+  // boost released at the 24h bound (a booster lost a boost they were promised),
+  // or anything unresolved for > 2h. A released post_log alone stays
+  // non-critical — the sweep re-anchors it.
+  const sendsUnrecorded = sends.unrecordedLast24h > 0;
+  const sendsReleasedFree = sends.releasedFreeBoostLast24h > 0;
+  if (sendsUnrecorded) issues.push("sends_unrecorded");
+  if (sendsReleasedFree) issues.push("sends_released_free");
+  if (sends.stuckLong) issues.push("sends_stuck_long");
 
   // "ok" = nothing the operator must act on. A failed balance read is a transient
   // WoC hiccup (not operator-actionable), so it does NOT flip ok→false and won't
   // page the operator on every upstream blip. A truly-down server returns no
   // response at all, which the external monitor catches anyway.
-  const critical = low || spendDisabled || backlogHigh || ceilingReached || !addressConfigured;
+  const critical =
+    low ||
+    spendDisabled ||
+    backlogHigh ||
+    ceilingReached ||
+    !addressConfigured ||
+    sendsUnrecorded ||
+    sendsReleasedFree ||
+    sends.stuckLong;
 
   return {
     ok: !critical,

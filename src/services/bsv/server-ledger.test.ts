@@ -169,4 +169,44 @@ describe("ledger core over SQLite", () => {
     expect(l.deleteOldFinals()).toBe(1);
     expect(l.get(H("b"))).toBeDefined();
   });
+
+  it("deleteOldFinals never deletes an unrecorded row (L1)", () => {
+    const l = new ServerLedger(new Database(":memory:"), clock);
+    l.tx(() => l.core.add(entry(H("a"), { state: "confirmed", unrecorded: true })));
+    now += 8 * DAY;
+    expect(l.deleteOldFinals()).toBe(0);
+    const n = l.db.prepare("SELECT COUNT(*) AS c FROM server_sends").get() as { c: number };
+    expect(n.c).toBe(1);
+  });
+
+  it("apply() inside its IMMEDIATE txn: confirmed → stale 461 stays confirmed (F2)", () => {
+    const l = new ServerLedger(new Database(":memory:"), clock);
+    l.tx(() => l.core.add(entry(H("a"), { state: "confirmed" })));
+    l.apply(entry(H("a")), {
+      outcome: "rejected",
+      byteIntrinsic: true,
+      code: "461",
+      description: "",
+      competingTxs: [],
+    });
+    expect(l.get(H("a"))?.state).toBe("confirmed");
+    expect(l.reservedOutpoints().has(`${H("f")}:1`)).toBe(true);
+  });
+
+  it("health counts split released free boosts from released post logs; >2h is stuckLong", () => {
+    const l = new ServerLedger(new Database(":memory:"), clock);
+    l.tx(() => {
+      l.core.add(entry(H("a"), { kind: "post_log", state: "released", inputs: [] }));
+    });
+    let h = l.healthCounts();
+    expect(h).toMatchObject({ releasedLast24h: 1, releasedFreeBoostLast24h: 0, stuckLong: false });
+    l.tx(() => {
+      l.core.add(entry(H("b"), { state: "released", inputs: [{ txid: H("2"), vout: 0 }] }));
+      l.core.add(entry(H("c"), { state: "held", inputs: [{ txid: H("3"), vout: 0 }] }));
+    });
+    h = l.healthCounts();
+    expect(h).toMatchObject({ releasedLast24h: 2, releasedFreeBoostLast24h: 1 });
+    now += 2 * 60 * 60 * 1000 + 1;
+    expect(l.healthCounts().stuckLong).toBe(true);
+  });
 });

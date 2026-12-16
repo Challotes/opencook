@@ -140,6 +140,65 @@ describe("health route — integration", () => {
     expect(body.wallet).toMatchObject({ balanceSats: 500_000, spendableSats: 0, low: false });
   });
 
+  /** Insert a server_sends row directly (counts only reach the body). */
+  async function sendRow(over: {
+    kind: string;
+    state: string;
+    ageMs: number;
+    unrecorded?: number;
+  }): Promise<void> {
+    const { db } = await import("@/lib/db");
+    const t = Date.now() - over.ageMs;
+    db.prepare(
+      `INSERT INTO server_sends (txid, kind, state, post_id, actor, address, raw_tx, inputs_json,
+         created_at, last_sent_at, unrecorded)
+       VALUES (?, ?, ?, 1, '1SomeBooster', '1Server', '00', '[]', ?, ?, ?)`
+    ).run(randomTxid(), over.kind, over.state, t, t, over.unrecorded ?? 0);
+  }
+  function randomTxid(): string {
+    return Array.from(
+      { length: 64 },
+      () => "0123456789abcdef"[Math.floor(Math.random() * 16)]
+    ).join("");
+  }
+
+  it("CRITICAL sends_unrecorded (503) when a payment went live but could not be recorded", async () => {
+    const { GET } = await import("./route");
+    await sendRow({ kind: "free_boot", state: "confirmed", ageMs: 60_000, unrecorded: 1 });
+    const res = await GET(makeRequest(nextIp()));
+    const body = await res.json();
+    expect(res.status).toBe(503);
+    expect(body.issues).toContain("sends_unrecorded");
+    expect(body.sends.unrecordedLast24h).toBe(1);
+  });
+
+  it("CRITICAL sends_released_free (503) for a released free boost; a released post log alone stays 200", async () => {
+    const { GET } = await import("./route");
+    await sendRow({ kind: "post_log", state: "released", ageMs: 60_000 });
+    let res = await GET(makeRequest(nextIp()));
+    let body = await res.json();
+    expect(res.status).toBe(200);
+    expect(body.issues).not.toContain("sends_released_free");
+    expect(body.sends).toMatchObject({ releasedLast24h: 1, releasedFreeBoostLast24h: 0 });
+
+    vi.resetModules(); // bust the 10s snapshot cache (fresh in-memory DB too)
+    const fresh = await import("./route");
+    await sendRow({ kind: "free_boot", state: "released", ageMs: 60_000 });
+    res = await fresh.GET(makeRequest(nextIp()));
+    body = await res.json();
+    expect(res.status).toBe(503);
+    expect(body.issues).toContain("sends_released_free");
+  });
+
+  it("CRITICAL sends_stuck_long (503) for anything unresolved > 2h", async () => {
+    const { GET } = await import("./route");
+    await sendRow({ kind: "post_log", state: "held", ageMs: 2 * 60 * 60_000 + 60_000 });
+    const res = await GET(makeRequest(nextIp()));
+    const body = await res.json();
+    expect(res.status).toBe(503);
+    expect(body.issues).toEqual(expect.arrayContaining(["sends_stuck", "sends_stuck_long"]));
+  });
+
   it("server send ledger: counts only, and a stuck send is a NON-critical sends_stuck", async () => {
     const { GET } = await import("./route");
     const { db } = await import("@/lib/db");
@@ -171,7 +230,9 @@ describe("health route — integration", () => {
       liveUnrecorded: 0,
       oldestUnresolvedSec: 0,
       stuck: false,
+      stuckLong: false,
       releasedLast24h: 0,
+      releasedFreeBoostLast24h: 0,
       unrecordedLast24h: 0,
     });
     expect(body.issues).not.toContain("sends_stuck");
