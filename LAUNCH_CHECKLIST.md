@@ -141,6 +141,35 @@ Goal: prove the deploy MECHANICS with no real domain, no funded key, a junk DB. 
 - [ ] `wallet.ts` invalid-WIF handler: log `e.message` only (avoid echoing key material on misconfig).
 - [ ] Reconcile SECURITY_AUDIT.md (H3 effectively resolved). Tracked debt: PBKDF2 100k→600k, CSP nonce, authenticated financial reads.
 
+## Server send ledger (Batch C) — deploy steps + operator runbook
+
+> Branch `feat/server-send-ledger`. The server wallet (free boosts + post logging) now writes every signed payment to the `server_sends` table BEFORE broadcasting it and re-sends the SAME tx until it lands. DECISIONS "Server wallet adopts the send ledger (Batch C)".
+
+**Before the push**
+- [ ] Railway volume backup (the table is additive, but back up anyway).
+- [ ] On a block explorer, the server address shows **no unconfirmed transactions** (the new code spends only confirmed coins plus its own ledger change, so an unconfirmed tip from the OLD process would sit unused for ~1 block).
+- [ ] The server address holds **at least 3 (ideally 5) separate confirmed coins** — send the top-up as several outputs. While the newest tx is held, the coin it spends is reserved; spare coins keep free boosts and posts flowing (otherwise free boosts route to paid and posts queue until it clears).
+
+**After the deploy**
+- [ ] `/api/health` has a `sends` block, all zeros; `ok` unchanged; `wallet.spendableSats` is present.
+- [ ] Post one message → chain icon appears; the explorer shows ONE record (with `cid` + `ts`).
+- [ ] Post three messages within ~10 s → all three anchor within a couple of minutes, exactly one record each.
+- [ ] Free boost from a fresh identity → Bootboard updates, free boosts remaining drops by exactly 1.
+- [ ] Two free boosts back to back; if one shows "Boost sent — confirming…" it appears without another tap, and tapping again shows the same notice without lowering the remaining count.
+- [ ] Paid boost, then immediately post → the server's post tx does NOT spend the just-received platform share (foreign coins wait one confirmation — this includes a free boost's own platform share).
+- [ ] Restart the service, then post → it anchors straight away (the 0-conf chain continues from the ledger).
+- [ ] 15 min later: `sends.stuck` is false, `held` is 0, and the logs have no `[OpenCook ALERT]` lines.
+
+**Runbook**
+- **`sends_stuck` (non-critical health issue).** A server payment has been unresolved > 15 min, or live but unrecorded > 5 min. Usually clears itself (the orphan parent confirms, the next block arrives). Check the logs for `OpenCook wallet` / `OpenCook resolver` lines.
+- **Long 0-conf chains** (a burst of posts, e.g. launch-day seeding): ARC may answer "too long mempool chain"; that classifies as indeterminate, so the payment is held and re-sent until the next block mines the chain. It clears itself — no action. Several funding coins keep the chains short.
+- **The wedge.** The 24h release only fires after a real network answer. If ARC answers a stuck tx with something that is not an answer (a generic 4xx / an outage) forever, its coin stays reserved. To fix by hand, from a shell on the service:
+  1. `DATABASE_PATH=/data/local.db node scripts/release-send.mjs` — lists unresolved server payments (dry run, read-only).
+  2. Look each stuck txid up on a block explorer. **If it is in a block or the mempool, do NOT release it** (it will resolve; if ARC itself is broken, that is a broadcaster problem).
+  3. Only if the explorer has never seen it: `DATABASE_PATH=/data/local.db node scripts/release-send.mjs --txid <txid> --release`. The tool refuses live/confirmed entries. A released free boost is never recorded (no grant refund); a released post log is re-anchored by the sweep with a new tx.
+- **Kill-switch** (`BSV_WALLET_SPEND_DISABLED=true`) also pauses re-sends of already-signed payments; live ones are still recorded; nothing expires while it is on.
+- **Rollback** to the previous build is safe (old code ignores the table). Never drop `server_sends`; on roll-forward the resolver resumes.
+
 ## Before the next push / the token drop (Collectibles + airdrop)
 
 > The site is already live (quiet launch). These are pre-next-push / pre-token-drop verifications for the Collectibles + airdrop work, NOT launch blockers.

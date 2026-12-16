@@ -5,7 +5,7 @@
  * critical condition: wallet low, kill-switch on, anchor backlog high,
  * daily spend ceiling reached, and no server WIF configured.
  *
- * getBalance is mocked (no WoC contact).
+ * The wallet balance read (getWalletBalances) is mocked (no WoC contact).
  *
  * The health route has a 10s module-level cache. We bust it per-test by
  * calling vi.resetModules() + re-importing the route handler, which gives
@@ -32,9 +32,10 @@ describe("health route — integration", () => {
     vi.resetModules();
     vi.doMock("@/services/bsv/wallet", () => ({
       getBalance: vi.fn().mockResolvedValue(500_000),
+      getWalletBalances: vi.fn().mockResolvedValue({ totalSats: 500_000, spendableSats: 500_000 }),
       getServerAddress: vi.fn().mockReturnValue("1ServerWalletAddressForTest"),
       isServerSpendDisabled: vi.fn().mockReturnValue(false),
-      buildAndBroadcast: vi.fn(),
+      sendPayment: vi.fn(),
       SERVER_FEE_BUFFER_SATS: 300,
     }));
     delete process.env.SERVER_DAILY_SPEND_SATS;
@@ -73,7 +74,10 @@ describe("health route — integration", () => {
   it("reports wallet_low and 503 when balance is below alert threshold", async () => {
     const { GET } = await import("./route");
     const walletMod = await import("@/services/bsv/wallet");
-    vi.mocked(walletMod.getBalance).mockResolvedValue(5_000); // below 10_000 threshold
+    vi.mocked(walletMod.getWalletBalances).mockResolvedValue({
+      totalSats: 5_000, // below 10_000 threshold
+      spendableSats: 5_000,
+    });
 
     const res = await GET(makeRequest(nextIp()));
     const body = await res.json();
@@ -87,7 +91,7 @@ describe("health route — integration", () => {
   /**
    * ⚠ REGRESSION GUARD (production misfire on the openbook fork, 2026-08-14).
    *
-   * `getBalance()` without `strict` degrades to an empty UTXO set on any
+   * A non-strict balance read degrades to an empty coin set on any
    * WhatsOnChain failure and returns 0 WITHOUT throwing — so an unreadable
    * wallet arrived here as a balance of zero and reported `wallet_low`
    * (critical, 503, pages the operator) against a wallet holding ~667k sats
@@ -97,7 +101,7 @@ describe("health route — integration", () => {
   it("reports balance_read_failed as NON-critical (200) when the balance cannot be read", async () => {
     const { GET } = await import("./route");
     const walletMod = await import("@/services/bsv/wallet");
-    vi.mocked(walletMod.getBalance).mockRejectedValue(new Error("WhatsOnChain HTTP 429"));
+    vi.mocked(walletMod.getWalletBalances).mockRejectedValue(new Error("WhatsOnChain HTTP 429"));
 
     const res = await GET(makeRequest(nextIp()));
     const body = await res.json();
@@ -116,7 +120,61 @@ describe("health route — integration", () => {
 
     await GET(makeRequest(nextIp()));
 
-    expect(walletMod.getBalance).toHaveBeenCalledWith({ strict: true });
+    // getWalletBalances is strict by construction (throws on a failed read);
+    // the degrading spend-side getBalance must not be what health reports.
+    expect(walletMod.getWalletBalances).toHaveBeenCalled();
+    expect(walletMod.getBalance).not.toHaveBeenCalled();
+  });
+
+  it("wallet_low is judged on the TOTAL held, not on what is spendable this minute", async () => {
+    const { GET } = await import("./route");
+    const walletMod = await import("@/services/bsv/wallet");
+    // The newest tx is held → little is spendable right now, but the wallet holds plenty.
+    vi.mocked(walletMod.getWalletBalances).mockResolvedValue({
+      totalSats: 500_000,
+      spendableSats: 0,
+    });
+    const res = await GET(makeRequest(nextIp()));
+    const body = await res.json();
+    expect(res.status).toBe(200);
+    expect(body.wallet).toMatchObject({ balanceSats: 500_000, spendableSats: 0, low: false });
+  });
+
+  it("server send ledger: counts only, and a stuck send is a NON-critical sends_stuck", async () => {
+    const { GET } = await import("./route");
+    const { db } = await import("@/lib/db");
+    const old = Date.now() - 20 * 60_000; // 20 min ago
+    db.prepare(
+      `INSERT INTO server_sends (txid, kind, state, post_id, actor, address, raw_tx, inputs_json,
+         created_at, last_sent_at)
+       VALUES (?, 'free_boot', 'held', 1, '1SomeBooster', '1Server', '00', '[]', ?, ?)`
+    ).run("a".repeat(64), old, old);
+    const res = await GET(makeRequest(nextIp()));
+    const body = await res.json();
+    expect(res.status).toBe(200);
+    expect(body.ok).toBe(true);
+    expect(body.issues).toContain("sends_stuck");
+    expect(body.sends).toMatchObject({ held: 1, pending: 0, liveUnrecorded: 0, stuck: true });
+    // No secrets / identities: no txid, actor or address anywhere in the body.
+    const text = JSON.stringify(body);
+    expect(text).not.toContain("a".repeat(64));
+    expect(text).not.toContain("1SomeBooster");
+    expect(text).not.toContain("1Server");
+  });
+
+  it("a fresh, empty send ledger reports all zeros and no sends_stuck", async () => {
+    const { GET } = await import("./route");
+    const body = await (await GET(makeRequest(nextIp()))).json();
+    expect(body.sends).toEqual({
+      pending: 0,
+      held: 0,
+      liveUnrecorded: 0,
+      oldestUnresolvedSec: 0,
+      stuck: false,
+      releasedLast24h: 0,
+      unrecordedLast24h: 0,
+    });
+    expect(body.issues).not.toContain("sends_stuck");
   });
 
   it("reports kill_switch_on and 503 when server spending is disabled", async () => {
