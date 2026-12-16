@@ -172,6 +172,8 @@ Goal: prove the deploy MECHANICS with no real domain, no funded key, a junk DB. 
   3. Only if the explorer has never seen it: `DATABASE_PATH=/data/local.db node scripts/release-send.mjs --txid <txid> --release`. The tool refuses live/confirmed entries. A released free boost is never recorded (no grant refund); a released post log is re-anchored by the sweep with a new tx.
 - **Kill-switch** (`BSV_WALLET_SPEND_DISABLED=true`) also pauses re-sends of already-signed payments; live ones are still recorded; nothing expires while it is on.
 - **Rollback** to the previous build is safe (old code ignores the table). Never drop `server_sends`; on roll-forward the resolver resumes.
+- **After EVERY push, confirm the deploy succeeded.** A failed Railway build is silent — the site keeps serving the old version. Check the commit's status on GitHub (green tick / Railway "success") or the Railway dashboard, then `/api/health`. If it failed, open the Railway build log before pushing anything else.
+- **`db_in_memory` (critical 503).** The app is serving from a throwaway in-memory database instead of `/data/local.db` — nothing would persist. Only possible if `NEXT_PHASE=phase-production-build` is set at runtime: remove that variable from Railway and redeploy.
 
 ## Before the next push / the token drop (Collectibles + airdrop)
 

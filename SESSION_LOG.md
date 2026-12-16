@@ -2,6 +2,18 @@
 
 > Short summaries of each working session. AI agents: add an entry before ending any significant session.
 
+## 2026-12-16 — Docs catch-up after the send-ledger work (docs only)
+
+- **Category:** documentation. No code changed.
+- **ROADMAP.md:** it had not been updated since August. Added the section "Boost reliability: the send ledger", covering the browser ledger, Phase 0, Batch C, and the health and build fixes (all live), plus open owner decisions and deferred items. Also added "Next up": fork batch D (PBKDF2), then batch E (framework/security), then the template repo, then small fixes.
+- **DECISIONS.md:** three new settled entries:
+  - process-wide state on `globalThis` (two Turbopack runtimes);
+  - the health balance equals true holdings;
+  - `next build` uses an in-memory DB, plus the rule to check every deploy succeeded.
+- **CLAUDE.md:** the `db.ts` entry now covers the build-phase in-memory DB. The health entry now covers `db_in_memory` and how the balance is calculated.
+- **LAUNCH_CHECKLIST.md:** two runbook lines: confirm every deploy succeeded, and what to do if `db_in_memory` fires.
+- **Process going forward:** update ROADMAP whenever a batch finishes, not only DECISIONS and SESSION_LOG.
+
 ## 2026-12-16 — Build fix: in-memory DB during `next build` (branch `fix/build-db-race`)
 
 - **Bug fix (deploy).** The Railway build of b937541 failed: `next build`'s parallel page-data workers raced on schema init against one file ("database is locked") despite busy_timeout. `src/lib/db.ts` now opens `:memory:` when `NEXT_PHASE === "phase-production-build"` (set by Next only in the build process and its workers, never by `next start`). The build needs no real data (Railway's build has no volume; the ISR home page refetches within 10s).
