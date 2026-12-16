@@ -354,6 +354,8 @@ describe("boot-confirm route — rejection paths", () => {
     expect(res.status).toBe(422);
     const body = await res.json();
     expect(body.code).toBe("BOOT_UNDERPAID");
+    // Deterministic refusal → decided BEFORE the ARC re-broadcast (no ARC call).
+    expect(vi.mocked(broadcastTx)).not.toHaveBeenCalled();
   });
 
   it("returns 404 when post does not exist", async () => {
@@ -380,6 +382,7 @@ describe("boot-confirm route — rejection paths", () => {
 
     const res = await POST(req);
     expect(res.status).toBe(404);
+    expect(vi.mocked(broadcastTx)).not.toHaveBeenCalled();
   });
 
   it("returns 429 when rate-limited (11th request from same IP in 1 minute)", async () => {
