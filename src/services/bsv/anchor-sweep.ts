@@ -10,13 +10,16 @@
  * Single-flight + one broadcast per sweep, so it never contends beyond the
  * wallet mutex's natural serialization.
  *
- * Posts re-broadcast after a prior broadcast_timeout (unlike boots): a post-log
- * has no payee, so the worst case of a duplicate is one wasted ~66-sat OP_RETURN,
- * NOT a double-pay. See DECISIONS.md "Durable post-retry: timeout => re-sweep".
+ * Batch C (decision 1): the sweep owns posts that have NO payment yet; the
+ * server resolver owns payments that have not settled yet. A post whose
+ * post-log payment is pending / held / live in the send ledger is never swept
+ * (its SAME tx is re-sent by the resolver); a post is rebuilt only after its
+ * payment was definitively rejected, lost its coin to a foreign tx, or was
+ * released at the 24h bound. Spend is counted once, inside logPostOnChain.
  */
 import { db as defaultDb } from "@/lib/db";
-import { postLogCostSats, recordDailySpend } from "@/lib/server-spend-budget";
 import { logPostOnChain } from "./onchain";
+import { serverLedgerFor } from "./server-ledger";
 
 type DB = typeof defaultDb;
 
@@ -29,9 +32,10 @@ interface OrphanRow {
   content_id: string | null;
 }
 
-// Only sweep posts old enough that their inline first attempt (up to a 30s
-// broadcast timeout + 1s + a 30s retry) has definitely finished — avoids the
-// sweep racing an in-flight inline broadcast and double-anchoring routinely.
+// Only sweep posts old enough that their inline first attempt has finished.
+// Since Batch C this is belt-and-braces: the inline send's ledger entry (and
+// the commit check inside its insert transaction) already keeps the sweep from
+// building a second payment for the same post.
 const MIN_AGE_SECONDS = 90;
 const BASE_BACKOFF_MS = 15_000;
 const MAX_BACKOFF_MS = 5 * 60_000;
@@ -51,12 +55,16 @@ export async function sweepOrphans(db: DB = defaultDb): Promise<void> {
   if (sweepInFlight) return;
   sweepInFlight = true;
   try {
+    serverLedgerFor(db); // ensures the server_sends table exists on this handle
     const rows = db
       .prepare(
         `SELECT id, content, author_name, signature, pubkey, content_id
-         FROM posts
-         WHERE tx_id IS NULL AND created_at < datetime('now', ?)
-         ORDER BY id ASC
+         FROM posts p
+         WHERE p.tx_id IS NULL AND p.created_at < datetime('now', ?)
+           AND NOT EXISTS (SELECT 1 FROM server_sends s
+                           WHERE s.kind = 'post_log' AND s.post_id = p.id
+                             AND s.state IN ('pending','held','live'))
+         ORDER BY p.id ASC
          LIMIT 20`
       )
       .all(`-${MIN_AGE_SECONDS} seconds`) as OrphanRow[];
@@ -64,22 +72,25 @@ export async function sweepOrphans(db: DB = defaultDb): Promise<void> {
     const now = Date.now();
     for (const row of rows) {
       if (now < (nextAttemptAt.get(row.id) ?? 0)) continue; // backoff not elapsed
-      const txid = await logPostOnChain({
-        content: row.content,
-        author: row.author_name,
-        signature: row.signature,
-        pubkey: row.pubkey,
-        // Re-anchor with the SAME cid already stored on the row — the OP_RETURN
-        // stays chain-reproducible from (pubkey, content).
-        cid: row.content_id,
-      });
-      if (txid) {
-        db.prepare("UPDATE posts SET tx_id = ? WHERE id = ?").run(txid, row.id);
-        recordDailySpend(postLogCostSats(row.content));
+      const result = await logPostOnChain(
+        row.id,
+        {
+          content: row.content,
+          author: row.author_name,
+          signature: row.signature,
+          pubkey: row.pubkey,
+          // Re-anchor with the SAME cid already stored on the row — the OP_RETURN
+          // stays chain-reproducible from (pubkey, content).
+          cid: row.content_id,
+        },
+        db
+      );
+      if (result.status === "live" || result.status === "pending") {
+        // A payment exists (recorded now, or owned by the ledger/resolver).
         nextAttemptAt.delete(row.id);
         attemptCount.delete(row.id);
       } else {
-        // Failed (dry wallet / kill-switch / ARC down) — back off, never give up.
+        // Not sent / rejected (dry wallet / kill-switch / ARC refused) — back off, never give up.
         const n = (attemptCount.get(row.id) ?? 0) + 1;
         attemptCount.set(row.id, n);
         nextAttemptAt.set(

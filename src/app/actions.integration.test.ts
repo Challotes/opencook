@@ -16,7 +16,12 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 
 // Mock logPostOnChain so no real BSV broadcast happens in createPost
 vi.mock("@/services/bsv/onchain", () => ({
-  logPostOnChain: vi.fn().mockResolvedValue("mocktxid_post"),
+  logPostOnChain: vi.fn().mockResolvedValue({ status: "live", txid: "mocktxid_post" }),
+}));
+
+// Mock the ambient resolver tick (fire-and-forget side-effect of createPost / bootPost)
+vi.mock("@/services/bsv/server-resolver", () => ({
+  ambientTick: vi.fn().mockResolvedValue(undefined),
 }));
 
 // Mock sweepOrphans (fire-and-forget side-effect of createPost)
@@ -35,7 +40,7 @@ vi.mock("@/services/bsv/wallet", () => ({
   isServerSpendDisabled: vi.fn().mockReturnValue(false),
   getServerAddress: vi.fn().mockReturnValue("1PlatformAddressForTests"),
   getBalance: vi.fn().mockResolvedValue(500_000),
-  buildAndBroadcast: vi.fn(),
+  sendPayment: vi.fn(),
   SERVER_FEE_BUFFER_SATS: 300,
 }));
 
@@ -57,7 +62,7 @@ import { __resetBootAuthForTests } from "@/lib/boot-auth";
 import { freeBootMessage } from "@/lib/boot-message";
 import { db } from "@/lib/db";
 import { dailySpendStatus, FREE_BOOT_COST_SATS } from "@/lib/server-spend-budget";
-import { buildAndBroadcast, isServerSpendDisabled } from "@/services/bsv/wallet";
+import { isServerSpendDisabled, sendPayment } from "@/services/bsv/wallet";
 import { executeBoot } from "@/services/fairness/boot-orchestrator";
 import { bootPost, createPost, getPosts } from "./actions";
 
@@ -88,6 +93,7 @@ function truncateTables() {
   db.exec("DELETE FROM bootboard");
   db.exec("DELETE FROM boot_grants");
   db.exec("DELETE FROM posts");
+  db.exec("DELETE FROM server_sends");
 }
 
 // ── Tests ────────────────────────────────────────────────────────────────────
@@ -563,7 +569,7 @@ describe("bootPost — retap guard after an indeterminate free boost", () => {
     expect(retap.error).toBeUndefined();
     expect(grantsUsed()).toBe(1);
     expect(executeBoot).not.toHaveBeenCalled();
-    expect(buildAndBroadcast).not.toHaveBeenCalled();
+    expect(sendPayment).not.toHaveBeenCalled();
     expect(dailySpendStatus().spentSats).toBe(spentBefore);
   });
 
@@ -684,5 +690,82 @@ describe("bootPost — per-IP throttle before signature verification", () => {
     } finally {
       vi.mocked(headers).mockResolvedValue(defaultHeaders as never);
     }
+  });
+});
+
+describe("bootPost — durable in-flight check (server send ledger, Batch C)", () => {
+  beforeEach(() => {
+    truncateTables();
+    vi.clearAllMocks();
+    vi.mocked(isServerSpendDisabled).mockReturnValue(false);
+    __resetBootAuthForTests();
+    __resetRetapGuardForTests(); // the in-memory guard is empty — only the ledger knows
+  });
+
+  function insertPost(): number {
+    const pk = PrivateKey.fromRandom().toPublicKey().toString();
+    const r = db
+      .prepare("INSERT INTO posts (content, author_name, signature, pubkey) VALUES (?,?,?,?)")
+      .run("bootable", "anon_lg00", "fakesig", pk);
+    return r.lastInsertRowid as number;
+  }
+
+  function ledgerEntry(postId: number, state: string, actor = BOOSTER_ADDR) {
+    const now = Date.now();
+    db.prepare(
+      `INSERT INTO server_sends (txid, kind, state, post_id, actor, address, raw_tx, inputs_json,
+         created_at, last_sent_at)
+       VALUES (?, 'free_boot', ?, ?, ?, '1Server', '00', '[]', ?, ?)`
+    ).run(`${state[0]}`.repeat(64), state, postId, actor, now, now);
+  }
+
+  for (const state of ["pending", "held", "live"]) {
+    it(`an unresolved (${state}) free boost of this post by this booster → confirming; no grant, budget, IP slot or wallet`, async () => {
+      const postId = insertPost();
+      ledgerEntry(postId, state);
+      const spentBefore = dailySpendStatus().spentSats;
+      const r = await signedBootPost(postId, "anon_lg01");
+      expect(r).toMatchObject({ indeterminate: true, isFree: true, alreadyConfirming: true });
+      expect(r.txid).toBe(`${state[0]}`.repeat(64));
+      expect(r.error).toBeUndefined();
+      expect(executeBoot).not.toHaveBeenCalled();
+      expect(sendPayment).not.toHaveBeenCalled();
+      expect(dailySpendStatus().spentSats).toBe(spentBefore);
+    });
+  }
+
+  it("a settled (confirmed) boost does not block a new one; another booster is never blocked", async () => {
+    const postId = insertPost();
+    ledgerEntry(postId, "confirmed");
+    vi.mocked(executeBoot).mockResolvedValue({
+      success: true,
+      isFree: true,
+      txid: "x".repeat(64),
+      price: 1000,
+      recipients: 1,
+    });
+    expect((await signedBootPost(postId, "anon_lg02")).success).toBe(true);
+    vi.mocked(executeBoot).mockClear();
+    db.exec("DELETE FROM server_sends");
+    ledgerEntry(postId, "held", "1SomeoneElseEntirely");
+    expect((await signedBootPost(postId, "anon_lg02")).success).toBe(true);
+    expect(executeBoot).toHaveBeenCalledTimes(1);
+  });
+
+  it("H3 race: executeBoot reports a concurrent owner → confirming, and NO daily-budget charge", async () => {
+    const postId = insertPost();
+    vi.mocked(executeBoot).mockResolvedValue({
+      success: false,
+      indeterminate: true,
+      alreadyConfirming: true,
+      txid: "r".repeat(64),
+      isFree: true,
+      price: 1000,
+      recipients: 0,
+    });
+    const spentBefore = dailySpendStatus().spentSats;
+    const r = await signedBootPost(postId, "anon_lg03");
+    expect(r).toMatchObject({ indeterminate: true, alreadyConfirming: true, txid: "r".repeat(64) });
+    expect(dailySpendStatus().spentSats).toBe(spentBefore);
   });
 });

@@ -26,8 +26,9 @@ async function getBsvSdk() {
   return { PublicKey, Signature };
 }
 
-import { sweepOrphans } from "@/services/bsv/anchor-sweep";
 import { logPostOnChain } from "@/services/bsv/onchain";
+import { serverLedgerFor } from "@/services/bsv/server-ledger";
+import { ambientTick } from "@/services/bsv/server-resolver";
 import { isServerSpendDisabled } from "@/services/bsv/wallet";
 import { executeBoot } from "@/services/fairness/boot-orchestrator";
 import { getBootPrice, getBootPriceForUser } from "@/services/fairness/pricing";
@@ -127,31 +128,23 @@ export async function createPost(formData: FormData): Promise<CreatePostResult> 
     )
     .run(content, authorName, sigStr, pkStr, cid);
 
-  // Fire-and-forget: log on-chain, update tx_id if successful
+  // Fire-and-forget: log on-chain. ONE tx per post (Batch C): logPostOnChain
+  // records tx_id when live, leaves a held payment to the server resolver, and
+  // counts the day's spend once when a signed payment exists.
   const postId = result.lastInsertRowid as number;
-
-  logPostOnChain({
+  void logPostOnChain(postId, {
     content,
     author: authorName,
     signature: sigStr,
     pubkey: pkStr,
     cid,
-  })
-    .then((txid) => {
-      if (txid) {
-        db.prepare("UPDATE posts SET tx_id = ? WHERE id = ?").run(txid, postId);
-        recordDailySpend(postLogCostSats(content));
-      } else {
-        console.error(`OpenCook: on-chain logging returned null for post ${postId}`);
-      }
-    })
-    .catch((e) => {
-      console.error(`OpenCook: on-chain logging failed for post ${postId}`, e);
-    });
+  }).catch((e) => {
+    console.error(`OpenCook: on-chain logging failed for post ${postId}`, e);
+  });
 
-  // Durable guarantee: drain any older un-anchored post (this one is too fresh
-  // to be swept — see anchor-sweep MIN_AGE). Fire-and-forget, single-flight.
-  void sweepOrphans();
+  // Ambient clock: settle held server payments + drain older un-anchored posts
+  // (this one is too fresh to be swept). Fire-and-forget, single-flight.
+  void ambientTick();
 
   return { ok: true };
 }
@@ -318,9 +311,10 @@ export interface BootPostResult {
   bootPrice?: number;
   // Present on failure
   error?: string;
-  // Free-boot broadcast timed out — the boot MAY have landed. The client must
-  // treat this as "submitted" and NOT offer a retry (a retry double-pays). No
-  // `error` is set so the client doesn't show a failure/retry. Phase 2 Build A.
+  // Free boost signed and in the server send ledger but not yet accepted — the
+  // boost MAY be on-chain and the resolver finishes it. The client must treat
+  // this as "submitted" and NOT offer a retry. No `error` is set. `txid` names
+  // the ledger payment when known.
   indeterminate?: boolean;
   // With `indeterminate`: this was a RETAP answered by the retap guard — no new
   // boost was started and no grant was consumed, so the client must not count
@@ -392,19 +386,30 @@ export async function bootPost(
   // or paid (client must build tx). A read only — nothing is consumed here.
   const { isFree: grantAllowsFree, price: bootPrice } = getBootPriceForUser(db, booster);
 
-  // Retap guard (DECISIONS "... Batch C + Phase 0 hotfix", decision 4): this
-  // booster's last FREE boost of this post came back indeterminate (held /
-  // timeout / conflict — the server's payment may be on-chain). Answer the retap
-  // with the same "confirming" result: no grant, no per-IP free-boost slot, no
-  // daily budget, no wallet. Applies ONLY when this boost would otherwise be
-  // server-funded (the grant read above says free): the guard protects the
-  // server wallet from paying twice, and a paid boost costs the server nothing,
-  // so a user whose grants are exhausted is never blocked from PAYING — they go
-  // to the normal paid path (a deliberate, user-funded boost). Keyed on the
-  // VERIFIED address, so nobody can suppress someone else's boost.
-  if (grantAllowsFree && isBoostConfirming(booster, postId)) {
-    const processingMs = Math.round((performance.now() - start) * 100) / 100;
-    return { processingMs, indeterminate: true, isFree: true, alreadyConfirming: true };
+  // In-flight check (DECISIONS "Server wallet adopts the send ledger (Batch C)",
+  // decision 4): this booster already has a FREE boost of this post that is
+  // signed but not settled (pending / held / live-awaiting-record in the server
+  // send ledger). Answer the retap with the same "confirming" result: no grant,
+  // no per-IP free-boost slot, no daily budget, no wallet. The durable ledger
+  // check survives restarts; the in-memory retap guard is a same-process backup
+  // (cleared by the resolver once the ledger settles the boost). executeBoot
+  // repeats the ledger check INSIDE the insert transaction (H3), so two
+  // concurrent requests can't both start a payment. Applies ONLY when this boost
+  // would otherwise be server-funded: a user whose grants are exhausted is never
+  // blocked from PAYING. Keyed on the VERIFIED address.
+  if (grantAllowsFree) {
+    const inflight = serverLedgerFor(db).unresolvedFreeBoot(postId, booster);
+    if (inflight || isBoostConfirming(booster, postId)) {
+      void ambientTick();
+      const processingMs = Math.round((performance.now() - start) * 100) / 100;
+      return {
+        processingMs,
+        indeterminate: true,
+        isFree: true,
+        alreadyConfirming: true,
+        txid: inflight?.txid,
+      };
+    }
   }
 
   // Per-IP cap on SERVER-FUNDED free boots — additive defense that STACKS WITH
@@ -443,24 +448,31 @@ export async function bootPost(
   const processingMs = Math.round((performance.now() - start) * 100) / 100;
 
   if (!result.success) {
-    // Broadcast timed out — the free boot MAY have landed on-chain. Signal the
-    // client it's "submitted" (NO error → no "tap to retry", which would rebuild
-    // a new tx and double-pay this post). The grant is already consumed; the feed
-    // poll surfaces the boot if it landed. See Phase 2 Build A.
     if (result.indeterminate) {
-      // Broadcast timed out — the server wallet MAY have spent (the tx may have
-      // landed; the grant is consumed, not refunded). Count it against the daily
-      // ceiling — over-counting a non-landed tx is the safe direction for a cap.
+      // Signed and in the server send ledger, not yet accepted — the free boost
+      // MAY be on-chain and WILL be re-sent (same bytes) + recorded by the
+      // resolver. Tell the client "submitted" (NO error -> no "tap to retry").
+      void ambientTick();
+      if (result.alreadyConfirming) {
+        // A concurrent request owns this boost (H3): nothing was spent by THIS
+        // call — no daily-budget charge, no new guard entry.
+        return {
+          processingMs,
+          indeterminate: true,
+          isFree: true,
+          alreadyConfirming: true,
+          txid: result.txid,
+        };
+      }
+      // A signed server payment exists -> count it against the daily ceiling
+      // once, here (resends never count).
       recordDailySpend(FREE_BOOT_COST_SATS);
-      // Remember it so a retap of this post answers "confirming" instead of
-      // starting a second server-funded boost (retap guard above).
       markBoostConfirming(booster, postId);
-      return { processingMs, indeterminate: true, isFree: true };
+      return { processingMs, indeterminate: true, isFree: true, txid: result.txid };
     }
-    // Step 8: the free grant was exhausted concurrently (another in-flight boot
-    // consumed the last slot between the check above and executeBoot's atomic
-    // consume) — executeBoot signals this with isFree:false. Route to the paid
-    // path so the client transparently builds a paid boot instead of erroring.
+    // Not free after all (grant exhausted concurrently, kill-switch, server
+    // wallet can't cover it) — executeBoot signals this with isFree:false and
+    // consumed nothing. Route to the paid path transparently.
     if (!result.isFree) {
       return { processingMs, requiresPayment: true, bootPrice: result.price, isFree: false };
     }

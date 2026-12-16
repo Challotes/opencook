@@ -1,23 +1,40 @@
 /**
- * Server wallet broadcast outcomes (Phase 0 hotfix — DECISIONS.md "Server wallet
- * adopts the send ledger (Batch C) + Phase 0 hotfix").
+ * Server wallet on the send ledger (Batch C, step C2 — DECISIONS "Server wallet
+ * adopts the send ledger (Batch C)").
  *
  * Real @bsv/sdk keys/txs; ARC (broadcast seam) and WhatsOnChain (fetch) are
- * mocked. All keys are throwaway test keys generated per run.
+ * mocked; the ledger is an in-memory SQLite database. All keys are throwaway
+ * test keys generated per run.
  *
- * The invariant under test: once a signed tx has been handed to the broadcaster
- * it is NEVER rebuilt, whatever the answer; change is chained on only when the
- * network accepted the tx; the DOUBLE_SPEND self-heal (rebuild from fresh coins)
- * is gone.
+ * Invariants: a payment is in the ledger BEFORE it is broadcast; once handed to
+ * the broadcaster it is NEVER rebuilt; its inputs stay reserved until it
+ * resolves; change is chained on only once the network accepted the tx; foreign
+ * coins are spendable only once confirmed.
  */
 
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
 import { P2PKH, PrivateKey, Transaction } from "@bsv/sdk";
+import Database from "better-sqlite3";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
+vi.hoisted(() => {
+  process.env.DATABASE_PATH = ":memory:"; // never touch a real DB file
+});
 const { broadcastTx } = vi.hoisted(() => ({ broadcastTx: vi.fn() }));
 vi.mock("./broadcast", () => ({ broadcastTx }));
 
-import { __resetWalletForTests, __walletStateForTests, buildAndBroadcast } from "./wallet";
+import { outpointKey } from "./send-ledger";
+import { __setServerLedgerForTests, ServerLedger } from "./server-ledger";
+import {
+  __resetWalletForTests,
+  __setWalletTimingForTests,
+  getBalance,
+  getWalletBalances,
+  type SendPaymentRequest,
+  sendPayment,
+} from "./wallet";
 
 function randomHex32(): string {
   return Array.from(crypto.getRandomValues(new Uint8Array(32)))
@@ -29,12 +46,14 @@ const KEY = PrivateKey.fromRandom();
 const ADDR = KEY.toPublicKey().toAddress().toString();
 const PAYEE = PrivateKey.fromRandom().toPublicKey().toAddress().toString();
 
-let wocUtxos: Array<{ tx_hash: string; tx_pos: number; value: number; height: number }>;
+let woc: Array<{ tx_hash: string; tx_pos: number; value: number; height: number }>;
 let txHex: Map<string, string>;
-let competitorVin: Map<string, Array<{ txid: string; vout: number }>>;
 let fetchUrls: string[];
+let wocDown: boolean;
+let onHexFetch: (() => void) | null;
+let ledger: ServerLedger;
 
-function addFunding(sats: number): string {
+function addFunding(sats: number, height = 100): string {
   const t = new Transaction();
   t.addInput({
     sourceTXID: randomHex32(),
@@ -45,7 +64,7 @@ function addFunding(sats: number): string {
   t.addOutput({ lockingScript: new P2PKH().lock(ADDR), satoshis: sats });
   const id = t.id("hex") as string;
   txHex.set(id, t.toHex());
-  wocUtxos.push({ tx_hash: id, tx_pos: 0, value: sats, height: 100 });
+  woc.push({ tx_hash: id, tx_pos: 0, value: sats, height });
   return id;
 }
 
@@ -53,24 +72,29 @@ function installFetch() {
   globalThis.fetch = vi.fn(async (input: RequestInfo | URL) => {
     const url = String(input);
     fetchUrls.push(url);
-    if (url.endsWith("/unspent")) return new Response(JSON.stringify(wocUtxos), { status: 200 });
+    if (url.endsWith("/unspent")) {
+      if (wocDown) return new Response("down", { status: 503 });
+      return new Response(JSON.stringify(woc), { status: 200 });
+    }
     const hexMatch = url.match(/\/tx\/([0-9a-f]{64})\/hex$/);
     if (hexMatch) {
+      onHexFetch?.();
       const hex = txHex.get(hexMatch[1]);
       return hex ? new Response(hex, { status: 200 }) : new Response("nf", { status: 404 });
-    }
-    const txMatch = url.match(/\/tx\/([0-9a-f]{64})$/);
-    if (txMatch) {
-      const vin = competitorVin.get(txMatch[1]);
-      return vin
-        ? new Response(JSON.stringify({ vin }), { status: 200 })
-        : new Response("nf", { status: 404 });
     }
     throw new Error(`unexpected fetch ${url}`);
   }) as typeof fetch;
 }
 
 const OUTPUTS = () => [{ lockingScript: new P2PKH().lock(PAYEE), satoshis: 1_000 }];
+const req = (over: Partial<SendPaymentRequest> = {}): SendPaymentRequest => ({
+  outputs: OUTPUTS(),
+  kind: "free_boot",
+  postId: 1,
+  actor: "1Booster",
+  ledger,
+  ...over,
+});
 
 const SUCCESS = { status: "success", txid: "", message: "SEEN_ON_NETWORK" };
 const ALREADY_KNOWN = { status: "error", code: "257", description: "Transaction already known" };
@@ -80,179 +104,299 @@ const ORPHAN = {
   description: "SEEN_IN_ORPHAN_MEMPOOL",
 };
 const ARC_500 = { status: "error", code: "500", description: "Internal Server Error" };
-const ARC_404 = { status: "error", code: "404", description: "Not Found" };
 const REJECT_461 = { status: "error", code: "461", description: "unlocking scripts invalid" };
 
 const savedEnv = { ...process.env };
+const tmpFiles: string[] = [];
+const openDbs: Database.Database[] = [];
 
 beforeEach(() => {
   process.env.BSV_SERVER_WIF = KEY.toWif();
   delete process.env.BSV_WALLET_SPEND_DISABLED;
   __resetWalletForTests();
-  wocUtxos = [];
+  __setWalletTimingForTests({ orphanRetries: 1, orphanRetryDelayMs: 0, broadcastTimeoutMs: 200 });
+  ledger = new ServerLedger(new Database(":memory:"));
+  __setServerLedgerForTests(ledger);
+  woc = [];
   txHex = new Map();
-  competitorVin = new Map();
   fetchUrls = [];
+  wocDown = false;
+  onHexFetch = null;
   installFetch();
   broadcastTx.mockReset();
 });
 
 afterEach(() => {
   process.env = { ...savedEnv };
+  __setServerLedgerForTests(null);
+  for (const d of openDbs.splice(0)) d.close();
+  for (const p of tmpFiles.splice(0)) {
+    for (const s of ["", "-wal", "-shm"]) fs.rmSync(p + s, { force: true });
+  }
 });
 
-describe("buildAndBroadcast — classified outcomes, never rebuilt", () => {
-  it("live → success; change registered for 0-conf chaining; inputs marked spent", async () => {
-    const fund = addFunding(10_000);
-    broadcastTx.mockResolvedValueOnce(SUCCESS);
+const sentTxids = () => new Set(broadcastTx.mock.calls.map((c) => (c[0] as Transaction).id("hex")));
 
-    const r = await buildAndBroadcast(OUTPUTS());
-    expect(r.status).toBe("success");
-    expect(broadcastTx).toHaveBeenCalledTimes(1);
-    const st = __walletStateForTests();
-    expect(st.pendingChange).toHaveLength(1);
-    expect(st.pendingChange[0].tx_hash).toBe((r as { txid: string }).txid);
-    expect(st.spent).toContain(`${fund}:0`);
-    expect(st.reserved).toHaveLength(0);
+describe("sendPayment — ledger before broadcast, never rebuilt", () => {
+  it("live → status live; entry live; inputs reserved; change chainable", async () => {
+    const fund = addFunding(10_000);
+    broadcastTx.mockImplementationOnce(async (tx: Transaction) => {
+      // The entry exists BEFORE the broadcast.
+      expect(ledger.get(tx.id("hex") as string)?.state).toBe("pending");
+      return SUCCESS;
+    });
+    const r = await sendPayment(req());
+    expect(r.status).toBe("live");
+    const txid = (r as { txid: string }).txid;
+    const e = ledger.get(txid);
+    expect(e?.state).toBe("live");
+    expect(e?.actor).toBe("1Booster");
+    expect(ledger.reservedOutpoints().has(`${fund}:0`)).toBe(true);
+    expect(ledger.spendableChange(ADDR).map((c) => c.txid)).toEqual([txid]);
   });
 
-  it("already_known (257) → success, same as live", async () => {
+  it("already_known (257) → live, same as live", async () => {
     addFunding(10_000);
     broadcastTx.mockResolvedValueOnce(ALREADY_KNOWN);
-    const r = await buildAndBroadcast(OUTPUTS());
-    expect(r.status).toBe("success");
-    expect(__walletStateForTests().pendingChange).toHaveLength(1);
+    expect((await sendPayment(req())).status).toBe("live");
   });
 
-  it("ORPHAN → broadcast_unresolved/held: one broadcast, no rebuild, no change, reservation released", async () => {
+  it("ORPHAN → pending: the SAME tx re-sent in place, never rebuilt; inputs stay reserved", async () => {
     const fund = addFunding(50_000); // largest coin → selected
     addFunding(10_000); // fresh coin a rebuild could have used
     broadcastTx.mockResolvedValue(ORPHAN);
-
-    const r = await buildAndBroadcast(OUTPUTS());
-    expect(r.status).toBe("broadcast_unresolved");
-    if (r.status !== "broadcast_unresolved") throw new Error("unreachable");
-    expect(r.outcome).toBe("held");
-    expect(r.txid).toMatch(/^[0-9a-f]{64}$/);
-    expect(broadcastTx).toHaveBeenCalledTimes(1);
-    const st = __walletStateForTests();
-    expect(st.pendingChange).toHaveLength(0);
-    expect(st.reserved).toHaveLength(0);
-    // A non-answer never blacklists the inputs (a false timeout must not strand a coin).
-    expect(st.spent).not.toContain(`${fund}:0`);
+    const r = await sendPayment(req());
+    expect(r.status).toBe("pending");
+    expect(broadcastTx).toHaveBeenCalledTimes(2); // first send + 1 in-place resend
+    expect(sentTxids().size).toBe(1);
+    const e = ledger.get((r as { txid: string }).txid);
+    expect(e?.state).toBe("held");
+    expect(e?.hadNonAnswer).toBe(true);
+    expect(ledger.all()).toHaveLength(1);
+    expect(ledger.reservedOutpoints().has(`${fund}:0`)).toBe(true);
+    expect(ledger.spendableChange(ADDR)).toHaveLength(0); // never chain on held change
   });
 
-  it("5xx → broadcast_unresolved/indeterminate, no rebuild", async () => {
+  it("5xx / thrown / timeout → pending (held), one tx each", async () => {
     addFunding(10_000);
-    broadcastTx.mockResolvedValue(ARC_500);
-    const r = await buildAndBroadcast(OUTPUTS());
-    expect(r).toMatchObject({ status: "broadcast_unresolved", outcome: "indeterminate" });
-    expect(broadcastTx).toHaveBeenCalledTimes(1);
+    addFunding(11_000);
+    addFunding(12_000);
+    broadcastTx.mockResolvedValueOnce(ARC_500);
+    expect((await sendPayment(req({ postId: 1 }))).status).toBe("pending");
+    broadcastTx.mockRejectedValueOnce(new Error("fetch failed"));
+    expect((await sendPayment(req({ postId: 2 }))).status).toBe("pending");
+    broadcastTx.mockImplementationOnce(() => new Promise(() => {}));
+    expect((await sendPayment(req({ postId: 3 }))).status).toBe("pending");
+    expect(broadcastTx).toHaveBeenCalledTimes(3);
+    expect(ledger.all().map((e) => e.state)).toEqual(["held", "held", "held"]);
   });
 
-  it("generic 4xx (404) → indeterminate, not a definitive failure", async () => {
-    addFunding(10_000);
-    broadcastTx.mockResolvedValue(ARC_404);
-    const r = await buildAndBroadcast(OUTPUTS());
-    expect(r).toMatchObject({ status: "broadcast_unresolved", outcome: "indeterminate" });
-  });
-
-  it("thrown broadcast (network error) → indeterminate, no rebuild", async () => {
-    addFunding(10_000);
-    broadcastTx.mockRejectedValue(new Error("fetch failed"));
-    const r = await buildAndBroadcast(OUTPUTS());
-    expect(r).toMatchObject({ status: "broadcast_unresolved", outcome: "indeterminate" });
-    expect(broadcastTx).toHaveBeenCalledTimes(1);
-  });
-
-  it("DOUBLE_SPEND with competingTxs → conflict; the self-heal is GONE (no rebuild)", async () => {
-    const fund = addFunding(50_000); // largest coin → selected
-    addFunding(10_000); // fresh coin the old self-heal would have rebuilt from
-    const competitor = randomHex32();
-    competitorVin.set(competitor, [{ txid: fund, vout: 0 }]);
-    broadcastTx.mockResolvedValue({
+  it("foreign conflict → rejected, coin stays reserved, no rebuild; the next send uses another coin", async () => {
+    const fund = addFunding(50_000);
+    const other = addFunding(10_000);
+    broadcastTx.mockResolvedValueOnce({
       status: "error",
       code: "DOUBLE_SPEND_ATTEMPTED",
       description: "DOUBLE_SPEND_ATTEMPTED",
-      more: { competingTxs: [competitor] },
+      more: { competingTxs: [randomHex32()] },
     });
-
-    const r = await buildAndBroadcast(OUTPUTS());
-    expect(r).toMatchObject({
-      status: "broadcast_unresolved",
-      outcome: "conflict",
-      competingTxs: [competitor],
-    });
-    // Exactly ONE broadcast — the old code rebuilt from fresh coins up to 3 times.
+    const r = await sendPayment(req());
+    expect(r.status).toBe("rejected");
     expect(broadcastTx).toHaveBeenCalledTimes(1);
-    const st = __walletStateForTests();
-    expect(st.pendingChange).toHaveLength(0);
-    // Our input the competitor spends is blacklisted (stale WoC can't re-offer it).
-    expect(st.spent).toContain(`${fund}:0`);
+    const e = ledger.get((r as { txid: string }).txid);
+    expect(e?.keepInputsReserved).toBe(true);
+    expect(ledger.reservedOutpoints().has(`${fund}:0`)).toBe(true);
+
+    broadcastTx.mockResolvedValueOnce(SUCCESS);
+    const next = await sendPayment(req({ postId: 2 }));
+    expect(next.status).toBe("live");
+    const used = (broadcastTx.mock.calls[1][0] as Transaction).inputs.map(
+      (i) => `${i.sourceTransaction?.id("hex")}:${i.sourceOutputIndex}`
+    );
+    expect(used).toEqual([`${other}:0`]);
   });
 
-  it("conflict without a known competitor (466) → no blacklist on a guess", async () => {
+  it("conflict with our OWN earlier payment for the same boost → follow it, no rebuild", async () => {
+    const fund = addFunding(50_000);
+    // An earlier, held entry for the same (kind, post, actor) spending another coin.
+    const earlier = randomHex32();
+    ledger.tx(() =>
+      ledger.core.add({
+        txid: earlier,
+        rawTx: "00",
+        address: ADDR,
+        inputs: [{ txid: randomHex32(), vout: 0 }],
+        kind: "free_boot",
+        postId: 1,
+        actor: "1Booster",
+        state: "held",
+      })
+    );
+    broadcastTx.mockResolvedValueOnce({
+      status: "error",
+      code: "DOUBLE_SPEND_ATTEMPTED",
+      description: "DOUBLE_SPEND_ATTEMPTED",
+      more: { competingTxs: [earlier] },
+    });
+    const r = await sendPayment(req());
+    expect(r).toMatchObject({ status: "pending", txid: earlier });
+    expect(broadcastTx).toHaveBeenCalledTimes(1);
+    expect(ledger.get(earlier)?.state).toBe("live"); // revived → to be recorded (H1)
+    expect(ledger.reservedOutpoints().has(`${fund}:0`)).toBe(false); // the dead dup's coin
+  });
+
+  it("definitive rejection (461) → rejected; its coin is selectable again", async () => {
     const fund = addFunding(10_000);
-    broadcastTx.mockResolvedValue({ status: "error", code: "466", description: "conflict" });
-    const r = await buildAndBroadcast(OUTPUTS());
-    expect(r).toMatchObject({ status: "broadcast_unresolved", outcome: "conflict" });
-    expect(broadcastTx).toHaveBeenCalledTimes(1);
-    expect(__walletStateForTests().spent).not.toContain(`${fund}:0`);
+    broadcastTx.mockResolvedValueOnce(REJECT_461);
+    const r = await sendPayment(req());
+    expect(r.status).toBe("rejected");
+    expect(ledger.reservedOutpoints().has(`${fund}:0`)).toBe(false);
   });
 
-  it("definitive rejection (461) → broadcast_failed, inputs free, no rebuild", async () => {
-    addFunding(10_000);
-    broadcastTx.mockResolvedValue(REJECT_461);
-    const r = await buildAndBroadcast(OUTPUTS());
-    expect(r.status).toBe("broadcast_failed");
-    expect(broadcastTx).toHaveBeenCalledTimes(1);
-    const st = __walletStateForTests();
-    expect(st.reserved).toHaveLength(0);
-    expect(st.pendingChange).toHaveLength(0);
-  });
-
-  it("source-tx fetch failure → build_failed and NOTHING is broadcast", async () => {
+  it("source-tx fetch failure → not_sent, nothing in the ledger, nothing broadcast", async () => {
     const id = addFunding(10_000);
     txHex.delete(id);
-    const r = await buildAndBroadcast(OUTPUTS());
-    expect(r.status).toBe("build_failed");
+    const r = await sendPayment(req());
+    expect(r).toMatchObject({ status: "not_sent", reason: "source_unavailable" });
     expect(broadcastTx).not.toHaveBeenCalled();
-    expect(__walletStateForTests().reserved).toHaveLength(0);
+    expect(ledger.all()).toHaveLength(0);
   });
 
-  it("an unresolved tx's 0-conf change input is not chained on again", async () => {
-    addFunding(10_000);
-    broadcastTx.mockResolvedValueOnce(SUCCESS);
-    const first = await buildAndBroadcast(OUTPUTS());
-    expect(first.status).toBe("success");
-    const change = __walletStateForTests().pendingChange[0];
-    expect(change).toBeDefined();
-
-    // Second spend chains on the change, then comes back held.
-    broadcastTx.mockResolvedValueOnce(ORPHAN);
-    const second = await buildAndBroadcast(OUTPUTS());
-    expect(second.status).toBe("broadcast_unresolved");
-    const usedChange = (broadcastTx.mock.calls[1][0] as Transaction).inputs.some(
-      (i) => i.sourceTransaction?.id("hex") === change.tx_hash
-    );
-    expect(usedChange).toBe(true);
-    // The held tx may land → its input (the change) must not be re-offered from cache.
-    expect(__walletStateForTests().pendingChange).toHaveLength(0);
-  });
-
-  it("insufficient funds → insufficient_funds, nothing broadcast", async () => {
+  it("insufficient funds → not_sent, nothing broadcast", async () => {
     addFunding(600);
-    const r = await buildAndBroadcast(OUTPUTS());
-    expect(r.status).toBe("insufficient_funds");
+    expect(await sendPayment(req())).toMatchObject({ reason: "insufficient_funds" });
     expect(broadcastTx).not.toHaveBeenCalled();
   });
 
   it("kill-switch → spend_disabled, nothing fetched or broadcast", async () => {
     process.env.BSV_WALLET_SPEND_DISABLED = "true";
     addFunding(10_000);
-    const r = await buildAndBroadcast(OUTPUTS());
-    expect(r.status).toBe("spend_disabled");
+    expect(await sendPayment(req())).toMatchObject({ reason: "spend_disabled" });
     expect(broadcastTx).not.toHaveBeenCalled();
     expect(fetchUrls).toHaveLength(0);
+  });
+
+  it("commit refused → nothing written (its own writes roll back), nothing broadcast", async () => {
+    addFunding(10_000);
+    ledger.db.exec("CREATE TABLE IF NOT EXISTS probe (n INTEGER)");
+    const r = await sendPayment(
+      req({
+        commit: () => {
+          ledger.db.prepare("INSERT INTO probe (n) VALUES (1)").run();
+          return { ok: false, reason: "grant_exhausted" };
+        },
+      })
+    );
+    expect(r).toMatchObject({
+      status: "not_sent",
+      reason: "commit_refused",
+      detail: "grant_exhausted",
+    });
+    expect(broadcastTx).not.toHaveBeenCalled();
+    expect(ledger.all()).toHaveLength(0);
+    const probe = ledger.db.prepare("SELECT COUNT(*) AS c FROM probe").get() as { c: number };
+    expect(probe.c).toBe(0);
+  });
+});
+
+describe("coin selection from the ledger", () => {
+  it("an unconfirmed foreign coin is never selected; once confirmed it is", async () => {
+    const id = addFunding(10_000, 0); // e.g. a user's platform share, 0-conf
+    expect(await sendPayment(req())).toMatchObject({ reason: "insufficient_funds" });
+    expect(await getBalance()).toBe(0);
+    woc[0].height = 900_000;
+    broadcastTx.mockResolvedValueOnce(SUCCESS);
+    expect((await sendPayment(req())).status).toBe("live");
+    expect(ledger.reservedOutpoints().has(`${id}:0`)).toBe(true);
+  });
+
+  it("own live change is chained at 0-conf (with its raw tx), never re-offered once used", async () => {
+    addFunding(10_000);
+    broadcastTx.mockResolvedValue(SUCCESS);
+    const first = (await sendPayment(req({ postId: 1 }))) as { txid: string };
+    // WoC may already list the change as unconfirmed — it must not be double-counted.
+    const change = ledger.get(first.txid)?.change;
+    woc.push({
+      tx_hash: first.txid,
+      tx_pos: change?.vout ?? 0,
+      value: change?.satoshis ?? 0,
+      height: 0,
+    });
+    const second = (await sendPayment(req({ postId: 2 }))) as { txid: string };
+    const tx2 = broadcastTx.mock.calls[1][0] as Transaction;
+    expect(tx2.inputs.map((i) => i.sourceTransaction?.id("hex"))).toEqual([first.txid]);
+    // The first entry's change is now reserved by the second → not offered again.
+    expect(ledger.spendableChange(ADDR).map((c) => c.txid)).toEqual([second.txid]);
+  });
+
+  it("held change is NOT chained", async () => {
+    addFunding(10_000);
+    broadcastTx.mockResolvedValue(ORPHAN);
+    await sendPayment(req({ postId: 1 }));
+    broadcastTx.mockClear();
+    expect(await sendPayment(req({ postId: 2 }))).toMatchObject({ reason: "insufficient_funds" });
+    expect(broadcastTx).not.toHaveBeenCalled();
+  });
+
+  it("WhatsOnChain down → falls back to own live change only", async () => {
+    addFunding(10_000);
+    broadcastTx.mockResolvedValue(SUCCESS);
+    await sendPayment(req({ postId: 1 }));
+    wocDown = true;
+    expect((await sendPayment(req({ postId: 2 }))).status).toBe("live");
+    await expect(getWalletBalances()).rejects.toThrow(/unavailable/);
+  });
+
+  it("duplicate WoC outpoints are deduped", async () => {
+    addFunding(10_000);
+    woc.push({ ...woc[0] });
+    expect(await getBalance()).toBe(10_000);
+    expect(await getWalletBalances()).toEqual({ totalSats: 10_000, spendableSats: 10_000 });
+  });
+
+  it("health totals count unconfirmed coins; spendable does not", async () => {
+    addFunding(10_000, 100);
+    addFunding(5_000, 0);
+    expect(await getWalletBalances()).toEqual({ totalSats: 15_000, spendableSats: 10_000 });
+  });
+});
+
+describe("cross-process guard", () => {
+  it("a coin reserved by another connection between selection and insert → nothing broadcast", async () => {
+    const file = path.join(os.tmpdir(), `oc-wallet-${Date.now()}-${Math.random()}.db`);
+    tmpFiles.push(file);
+    const dbA = new Database(file);
+    const dbB = new Database(file);
+    openDbs.push(dbA, dbB);
+    const a = new ServerLedger(dbA);
+    const b = new ServerLedger(dbB);
+    __setServerLedgerForTests(a);
+    const fund = addFunding(10_000);
+    // While A fetches the source tx (after selecting `fund`), "process B" signs
+    // and records its own payment spending the same coin.
+    onHexFetch = () => {
+      onHexFetch = null;
+      b.tx(() =>
+        b.core.add({
+          txid: randomHex32(),
+          rawTx: "00",
+          address: ADDR,
+          inputs: [{ txid: fund, vout: 0 }],
+          kind: "post_log",
+          postId: 99,
+        })
+      );
+    };
+    const r = await sendPayment(req({ ledger: a }));
+    expect(r).toMatchObject({
+      status: "not_sent",
+      reason: "ledger_write_failed",
+      detail: "coin_reserved",
+    });
+    expect(broadcastTx).not.toHaveBeenCalled();
+    const spending = a
+      .all()
+      .filter((e) => e.inputs.some((i) => outpointKey(i.txid, i.vout) === `${fund}:0`));
+    expect(spending).toHaveLength(1);
   });
 });

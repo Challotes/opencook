@@ -29,11 +29,20 @@ import { pendingAnchorCount, sweepOrphans } from "./anchor-sweep";
 
 // ── Helpers ───────────────────────────────────────────────────────────────────
 
+/** logPostOnChain mock that anchors like the real one does on a live send. */
+function anchorsAs(txid: string) {
+  mockLogPostOnChain.mockImplementation(async (postId: number) => {
+    db.prepare("UPDATE posts SET tx_id = ? WHERE id = ? AND tx_id IS NULL").run(txid, postId);
+    return { status: "live", txid };
+  });
+}
+
 function truncateTables() {
   db.exec("DELETE FROM payouts");
   db.exec("DELETE FROM bootboard");
   db.exec("DELETE FROM boot_grants");
   db.exec("DELETE FROM posts");
+  db.exec("DELETE FROM server_sends");
 }
 
 /**
@@ -73,7 +82,7 @@ describe("anchor sweep roundtrip — integration", () => {
 
   it("sweepOrphans anchors an old un-anchored post and sets tx_id", async () => {
     const postId = insertOrphanPost("to-be-anchored");
-    mockLogPostOnChain.mockResolvedValue("txid_anchored_001");
+    anchorsAs("txid_anchored_001");
 
     await sweepOrphans(db);
 
@@ -98,7 +107,7 @@ describe("anchor sweep roundtrip — integration", () => {
 
   it("sweepOrphans leaves tx_id NULL when broadcast fails, never gives up", async () => {
     const postId = insertOrphanPost("broadcast-fails");
-    mockLogPostOnChain.mockResolvedValue(null); // ARC down / dry wallet
+    mockLogPostOnChain.mockResolvedValue({ status: "not_sent", reason: "insufficient_funds" });
 
     await sweepOrphans(db);
 
@@ -132,12 +141,12 @@ describe("anchor sweep roundtrip — integration", () => {
     expect(pendingAnchorCount(db)).toBe(2);
 
     // First sweep anchors one (single-flight, one broadcast per sweep)
-    mockLogPostOnChain.mockResolvedValue("txid_sweep_a");
+    anchorsAs("txid_sweep_a");
     await sweepOrphans(db);
     expect(pendingAnchorCount(db)).toBe(1);
 
     // Reset the in-flight guard — module var cleared at top of next call
-    mockLogPostOnChain.mockResolvedValue("txid_sweep_b");
+    anchorsAs("txid_sweep_b");
     await sweepOrphans(db);
     expect(pendingAnchorCount(db)).toBe(0);
   });
