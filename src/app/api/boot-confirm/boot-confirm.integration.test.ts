@@ -641,4 +641,58 @@ describe("boot-confirm route — send-ledger outcomes (record only live txs)", (
     // Payout rows match a single recording (platform + creator).
     expect(countRows(txid)).toBe(2);
   });
+
+  it("L3: two outputs to the same address → ONE payout row with summed sats (not a false 409)", async () => {
+    vi.mocked(broadcastTx).mockResolvedValue(ARC_SUCCESS as never);
+    const creatorKey = PrivateKey.fromRandom();
+    const creatorAddr = creatorKey.toPublicKey().toAddress().toString();
+    const postId = insertSignedPost(creatorKey.toPublicKey().toString());
+    const booterKey = PrivateKey.fromRandom();
+    const booterAddr = booterKey.toPublicKey().toAddress().toString();
+    const p2pkh = new P2PKH();
+    const sourceTx = new Transaction();
+    sourceTx.addOutput({ lockingScript: p2pkh.lock(booterAddr), satoshis: 50_000 });
+    const minPlatform =
+      Math.floor(FAIRNESS_CONFIG.bootPriceFloor * FAIRNESS_CONFIG.platformCut) - 2;
+    const tx = new Transaction();
+    tx.addInput({
+      sourceTXID: sourceTx.id("hex"),
+      sourceOutputIndex: 0,
+      unlockingScriptTemplate: p2pkh.unlock(booterKey),
+      sequence: 0xffffffff,
+      sourceTransaction: sourceTx,
+    });
+    tx.addOutput({ lockingScript: p2pkh.lock(TEST_PLATFORM_ADDR), satoshis: minPlatform });
+    tx.addOutput({ lockingScript: p2pkh.lock(TEST_PLATFORM_ADDR), satoshis: 100 });
+    tx.addOutput({ lockingScript: p2pkh.lock(creatorAddr), satoshis: 300 });
+    tx.addOutput({ lockingScript: p2pkh.lock(creatorAddr), satoshis: 200 });
+    tx.addOutput({ lockingScript: p2pkh.lock(booterAddr), satoshis: 40_000 });
+    tx.addOutput({ lockingScript: p2pkh.lock(booterAddr), satoshis: 1_000 });
+    await tx.sign();
+    const txid = tx.id("hex");
+    const res = await POST(
+      makeRequest(
+        {
+          postId,
+          txid,
+          rawTx: tx.toHex(),
+          booterPubkey: booterKey.toPublicKey().toString(),
+          signature: signBootMessage(booterKey, postId, txid),
+          booterName: "anon_l3",
+        },
+        ip()
+      )
+    );
+    expect(res.status).toBe(200);
+    const rows = db
+      .prepare(
+        "SELECT recipient_address AS a, amount_sats AS s, payout_type AS t FROM payouts WHERE txid = ? ORDER BY t"
+      )
+      .all(txid) as Array<{ a: string; s: number; t: string }>;
+    expect(rows).toEqual([
+      { a: creatorAddr, s: 500, t: "boost_bonus" },
+      { a: TEST_PLATFORM_ADDR, s: minPlatform + 100, t: "platform" },
+    ]);
+    expect(countBootboard()).toBe(1);
+  });
 });

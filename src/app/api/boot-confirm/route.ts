@@ -264,26 +264,30 @@ export async function POST(req: NextRequest) {
     );
   }
 
-  // Payout rows are built FROM the parsed on-chain outputs. The booter's change
-  // (P2PKH back to booterAddress) is excluded. recipient_pubkey is just an audit
-  // label — earnings joins on recipient_address (DECISIONS.md "Money surfaces key
-  // on the BSV address"), so "" is fine for chain-derived pool recipients.
-  const chainPayouts = txVouts
-    .filter((v) => v.address && v.address !== booterAddress && v.sats > 0)
-    .map((v) => {
-      const address = v.address as string;
+  // Payout rows are built FROM the parsed on-chain outputs, ONE ROW PER ADDRESS
+  // with its summed sats (`onChainByAddr`). A tx paying the same address in two
+  // outputs is valid, but one row per output collides with
+  // UNIQUE(txid, recipient_address) → the insert threw → the catch below turned
+  // it into a false 409 "already recorded" with nothing written. The booter's
+  // change (P2PKH back to booterAddress) is excluded. recipient_pubkey is just
+  // an audit label — earnings joins on recipient_address (DECISIONS.md "Money
+  // surfaces key on the BSV address"), so "" is fine for chain-derived pool
+  // recipients.
+  const chainPayouts = Array.from(onChainByAddr.entries())
+    .filter(([address, sats]) => address !== booterAddress && sats > 0)
+    .map(([address, sats]) => {
       if (address === platformAddress) {
-        return { address, sats: v.sats, payoutType: "platform", recipientPubkey: "platform" };
+        return { address, sats, payoutType: "platform", recipientPubkey: "platform" };
       }
       if (address === creatorAddress) {
         return {
           address,
-          sats: v.sats,
+          sats,
           payoutType: "boost_bonus",
           recipientPubkey: post.pubkey as string,
         };
       }
-      return { address, sats: v.sats, payoutType: "pool_share", recipientPubkey: "" };
+      return { address, sats, payoutType: "pool_share", recipientPubkey: "" };
     });
 
   // All SQLite writes wrapped in a single transaction. The replay check at the
