@@ -18,6 +18,7 @@
  * released at the 24h bound. Spend is counted once, inside logPostOnChain.
  */
 import { db as defaultDb } from "@/lib/db";
+import { processGlobal } from "@/lib/process-global";
 import { logPostOnChain } from "./onchain";
 import { serverLedgerFor } from "./server-ledger";
 
@@ -40,20 +41,27 @@ const MIN_AGE_SECONDS = 90;
 const BASE_BACKOFF_MS = 15_000;
 const MAX_BACKOFF_MS = 5 * 60_000;
 
-let sweepInFlight = false;
+// Process-wide (lib/process-global.ts): the sweep is fired from both the action
+// layer (createPost/bootPost ticks) and the route layer (GET /api/posts), which
+// load separate module copies in production — single-flight + backoff are
+// meant to be one per process.
+const _sweep = processGlobal("anchorSweep", () => ({
+  inFlight: false,
+  nextAttemptAt: new Map<number, number>(),
+  attemptCount: new Map<number, number>(),
+}));
 // postId -> earliest retry ts (ms). In-memory: lost on restart, which just means
 // an immediate retry after a deploy (desirable — a deploy may be the fix). No
 // thundering herd: single-flight + one broadcast per sweep.
-const nextAttemptAt = new Map<number, number>();
-const attemptCount = new Map<number, number>();
+const { nextAttemptAt, attemptCount } = _sweep;
 
 /**
  * Drain one straggler from the un-anchored queue. Fire-and-forget; never throws.
  * Safe to call on every request — single-flight makes concurrent calls no-ops.
  */
 export async function sweepOrphans(db: DB = defaultDb): Promise<void> {
-  if (sweepInFlight) return;
-  sweepInFlight = true;
+  if (_sweep.inFlight) return;
+  _sweep.inFlight = true;
   try {
     serverLedgerFor(db); // ensures the server_sends table exists on this handle
     const rows = db
@@ -105,7 +113,7 @@ export async function sweepOrphans(db: DB = defaultDb): Promise<void> {
   } catch (e) {
     console.error("OpenCook: orphan anchor sweep failed", e);
   } finally {
-    sweepInFlight = false;
+    _sweep.inFlight = false;
   }
 }
 

@@ -19,6 +19,8 @@
  * guarantee protects already-accepted posts. See DECISIONS.md all-posts-on-chain.
  */
 
+import { processGlobal } from "./process-global";
+
 // ~$0.20/day at ~$11.62/BSV (2026-06-19). Env-adjustable.
 const DEFAULT_DAILY_SPEND_SATS = 1_721_170;
 
@@ -43,28 +45,34 @@ function dailyLimitSats(): number {
   return Number.isFinite(v) && v > 0 ? v : DEFAULT_DAILY_SPEND_SATS;
 }
 
-let _spentSats = 0;
-let _dayKey = "";
+// Process-wide (lib/process-global.ts). In production the server-action layer
+// (createPost / bootPost — where hasDailyBudget ENFORCES) and the route-handler
+// layer (GET /api/posts → anchor sweep → recordDailySpend; /api/health) load
+// separate copies of this module; with module-level variables the sweep's spend
+// never reached the enforcing copy and health always read the routes' copy
+// (verified in the build output, 2026-12-16). One counter per process is what
+// this module always intended.
+const _state = processGlobal("dailySpend", () => ({ spentSats: 0, dayKey: "" }));
 
 function rollDay(): void {
   const today = new Date().toISOString().slice(0, 10); // UTC YYYY-MM-DD
-  if (today !== _dayKey) {
-    _dayKey = today;
-    _spentSats = 0;
+  if (today !== _state.dayKey) {
+    _state.dayKey = today;
+    _state.spentSats = 0;
   }
 }
 
 /** True if `sats` more spend fits under today's ceiling. Does NOT consume. */
 export function hasDailyBudget(sats: number): boolean {
   rollDay();
-  return _spentSats + sats <= dailyLimitSats();
+  return _state.spentSats + sats <= dailyLimitSats();
 }
 
 /** Record sats the server wallet actually spent today. */
 export function recordDailySpend(sats: number): void {
   if (sats <= 0) return;
   rollDay();
-  _spentSats += sats;
+  _state.spentSats += sats;
 }
 
 /** Current spend status (observability). */
@@ -76,8 +84,8 @@ export function dailySpendStatus(): {
   rollDay();
   const limit = dailyLimitSats();
   return {
-    spentSats: _spentSats,
+    spentSats: _state.spentSats,
     limitSats: limit,
-    remainingSats: Math.max(0, limit - _spentSats),
+    remainingSats: Math.max(0, limit - _state.spentSats),
   };
 }

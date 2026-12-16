@@ -28,6 +28,7 @@
 import { Transaction } from "@bsv/sdk";
 import { clearBoostConfirming } from "@/lib/boost-retap-guard";
 import { db as defaultDb } from "@/lib/db";
+import { processGlobal } from "@/lib/process-global";
 import { recordFreeBoot } from "@/services/fairness/boot-orchestrator";
 import { sweepOrphans } from "./anchor-sweep";
 import { recordPostLog } from "./onchain";
@@ -51,7 +52,13 @@ export function __setResolverTimingForTests(t: Partial<typeof _timing>): void {
   Object.assign(_timing, t);
 }
 
-let _lastRetentionAt = 0;
+// Process-wide (lib/process-global.ts): ambientTick is fired from both the
+// action layer and the route layer, which load separate module copies in
+// production; single-flight + the retention clock are meant to be one per process.
+const _proc = processGlobal("serverResolver", () => ({
+  tick: null as Promise<void> | null,
+  lastRetentionAt: 0,
+}));
 
 export interface ResolveReport {
   recorded: number;
@@ -166,8 +173,8 @@ export async function resolveServerSends(db: DB = defaultDb): Promise<ResolveRep
     }
   }
 
-  if (Date.now() - _lastRetentionAt >= _timing.retentionEveryMs) {
-    _lastRetentionAt = Date.now();
+  if (Date.now() - _proc.lastRetentionAt >= _timing.retentionEveryMs) {
+    _proc.lastRetentionAt = Date.now();
     try {
       ledger.deleteOldFinals();
     } catch (err) {
@@ -178,15 +185,13 @@ export async function resolveServerSends(db: DB = defaultDb): Promise<ResolveRep
   return { recorded, resent, expired, paused: false };
 }
 
-let _tick: Promise<void> | null = null;
-
 /**
  * Ambient clock: resolver pass, then one anchor-sweep step. Single-flight,
  * fire-and-forget, never throws. Safe to call on every request.
  */
 export function ambientTick(db: DB = defaultDb): Promise<void> {
-  if (_tick) return _tick;
-  _tick = (async () => {
+  if (_proc.tick) return _proc.tick;
+  _proc.tick = (async () => {
     try {
       await resolveServerSends(db);
     } catch (e) {
@@ -194,7 +199,7 @@ export function ambientTick(db: DB = defaultDb): Promise<void> {
     }
     await sweepOrphans(db);
   })().finally(() => {
-    _tick = null;
+    _proc.tick = null;
   });
-  return _tick;
+  return _proc.tick;
 }

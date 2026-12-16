@@ -24,6 +24,7 @@
  */
 
 import { type LockingScript, P2PKH, PrivateKey, SatoshisPerKilobyte, Transaction } from "@bsv/sdk";
+import { processGlobal } from "@/lib/process-global";
 import { sendWithOrphanResend } from "./send-flow";
 import { outpointKey, type SendEntry } from "./send-ledger";
 import { getServerLedger, type ServerLedger } from "./server-ledger";
@@ -32,7 +33,13 @@ let _serverKey: PrivateKey | null = null;
 
 // ── Transaction Mutex ──────────────────────────────────────────
 // Only one send (or resolver resend pass) executes at a time. Others queue.
-let _txMutexChain: Promise<void> = Promise.resolve();
+// Process-wide (lib/process-global.ts): the server-action layer (createPost /
+// bootPost) and the route-handler layer (GET /api/posts → resolver + sweep)
+// load separate copies of this module in production; a module-level chain gave
+// each layer its OWN mutex. The ledger's IMMEDIATE transactions kept that from
+// ever double-spending a coin, but the intended in-process serialisation is one
+// mutex, so it lives on globalThis.
+const _mutex = processGlobal("walletMutex", () => ({ chain: Promise.resolve() as Promise<void> }));
 
 function acquireTxMutex(): Promise<() => void> {
   let release: () => void = () => {};
@@ -40,9 +47,9 @@ function acquireTxMutex(): Promise<() => void> {
     release = resolve;
   });
   // Capture the current end of the chain as our "wait" point
-  const ticket = _txMutexChain.then(() => {});
+  const ticket = _mutex.chain.then(() => {});
   // Extend the chain: next caller waits until we call release()
-  _txMutexChain = _txMutexChain.then(() => gate);
+  _mutex.chain = _mutex.chain.then(() => gate);
   // When the previous operation finishes, hand back the release function
   return ticket.then(() => release);
 }
@@ -174,8 +181,8 @@ async function readWocUnspent(address: string): Promise<WocUtxo[]> {
 interface CoinView {
   /** What a new payment may spend right now (see the rules in the file header). */
   spendable: UTXO[];
-  /** WhatsOnChain total at ANY height (deduped); null when WoC was not read. */
-  wocTotal: number | null;
+  /** The raw WhatsOnChain unspent list (any height); null when WoC was not read. */
+  woc: WocUtxo[] | null;
 }
 
 /**
@@ -205,7 +212,7 @@ async function readCoins(
   own.sort((a, b) => b.value - a.value);
   const ownTotal = own.reduce((s, u) => s + u.value, 0);
   if (neededSats !== undefined && own.length > 0 && ownTotal >= neededSats) {
-    return { spendable: own, wocTotal: null };
+    return { spendable: own, woc: null };
   }
 
   let woc: WocUtxo[];
@@ -217,28 +224,63 @@ async function readCoins(
         ? e
         : new BalanceUnavailableError(e instanceof Error ? e.message : "read failed");
     }
-    return { spendable: own, wocTotal: null };
+    return { spendable: own, woc: null };
   }
 
   // Fresh reservations AFTER the network read (a send may have just landed).
   const reserved = ledger.reservedOutpoints();
   const seen = new Set(own.map((u) => outpointKey(u.tx_hash, u.tx_pos)));
   const allSeen = new Set<string>();
-  let wocTotal = 0;
   const usable: UTXO[] = [];
   for (const u of woc) {
     const key = outpointKey(u.tx_hash, u.tx_pos);
     // WoC has returned duplicate outpoints (DECISIONS 2026-06-03) — dedupe.
     if (allSeen.has(key)) continue;
     allSeen.add(key);
-    wocTotal += u.value;
     if (!(u.height > 0)) continue; // foreign coins only once confirmed
     if (reserved.has(key) || seen.has(key)) continue;
     seen.add(key);
     usable.push({ tx_hash: u.tx_hash, tx_pos: u.tx_pos, value: u.value });
   }
   const spendable = [...own, ...usable].sort((a, b) => b.value - a.value);
-  return { spendable, wocTotal };
+  return { spendable, woc };
+}
+
+/**
+ * What the wallet HOLDS (health's `balanceSats`, which drives `wallet_low`).
+ *
+ * WhatsOnChain's unspent list, at any height, keeps listing a CONFIRMED coin
+ * after an unconfirmed tx of ours spends it, next to that tx's unconfirmed
+ * change — summing it raw counted the same money twice (live, 2026-12-16:
+ * ~198.2M reported for a ~99.1M wallet right after a post-log spent the
+ * confirmed coin). So:
+ *   WoC outpoints NOT spent by one of our own ledger payments (reserved)
+ * + the change of our own payments (pending / held / live / confirmed) that is
+ *   not itself spent by a later payment and not already listed by WoC.
+ * Counting a pending/held payment's change (not its input) means a held tx
+ * neither doubles nor empties the figure. Reporting only — never used to
+ * select or spend coins. Pure; exported for tests.
+ */
+export function walletHoldings(
+  woc: Array<{ tx_hash: string; tx_pos: number; value: number }>,
+  reserved: ReadonlySet<string>,
+  ownChange: Array<{ txid: string; vout: number; satoshis: number }>
+): number {
+  const counted = new Set<string>();
+  let total = 0;
+  for (const u of woc) {
+    const key = outpointKey(u.tx_hash, u.tx_pos);
+    if (counted.has(key) || reserved.has(key)) continue; // dedupe; spent by us
+    counted.add(key);
+    total += u.value;
+  }
+  for (const c of ownChange) {
+    const key = outpointKey(c.txid, c.vout);
+    if (c.satoshis <= 0 || counted.has(key) || reserved.has(key)) continue;
+    counted.add(key);
+    total += c.satoshis;
+  }
+  return total;
 }
 
 /**
@@ -255,17 +297,31 @@ export async function getBalance(opts?: { strict?: boolean }): Promise<number> {
 }
 
 /**
- * For /api/health: `totalSats` = what the wallet holds (WhatsOnChain, any
- * height — so the critical `wallet_low` alarm does not fire just because the
- * newest tx is held for a minute); `spendableSats` = what a new payment can use
- * now. Strict: throws BalanceUnavailableError when WhatsOnChain can't be read.
+ * For /api/health: `totalSats` = what the wallet holds (`walletHoldings` — any
+ * height, so the critical `wallet_low` alarm does not fire just because the
+ * newest tx is held for a minute, and no double count of a coin our own
+ * unconfirmed tx spent); `spendableSats` = what a new payment can use now
+ * (unchanged). Strict: throws BalanceUnavailableError when WoC can't be read.
  */
 export async function getWalletBalances(): Promise<{ totalSats: number; spendableSats: number }> {
   const address = getServerAddress();
   if (!address) return { totalSats: 0, spendableSats: 0 };
-  const view = await readCoins(getServerLedger(), address, undefined, { strict: true });
+  const ledger = getServerLedger();
+  const view = await readCoins(ledger, address, undefined, { strict: true });
+  const ownChange = ledger
+    .all()
+    .filter(
+      (e) =>
+        e.address === address &&
+        e.change !== undefined &&
+        (e.state === "pending" ||
+          e.state === "held" ||
+          e.state === "live" ||
+          e.state === "confirmed")
+    )
+    .map((e) => e.change as { txid: string; vout: number; satoshis: number });
   return {
-    totalSats: view.wocTotal ?? 0,
+    totalSats: walletHoldings(view.woc ?? [], ledger.reservedOutpoints(), ownChange),
     spendableSats: view.spendable.reduce((s, u) => s + u.value, 0),
   };
 }
@@ -542,5 +598,5 @@ function sameIntent(e: SendEntry, req: SendPaymentRequest): boolean {
 /** Test seam: reset the cached key and the mutex. */
 export function __resetWalletForTests(): void {
   _serverKey = null;
-  _txMutexChain = Promise.resolve();
+  _mutex.chain = Promise.resolve();
 }
