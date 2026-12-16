@@ -21,15 +21,23 @@
  * offered for 0-conf chaining — NEVER the change of a pending/held tx (if that
  * tx later dies, a child spending its change dies with it).
  *
- * Storage-agnostic: the core talks to a tiny `LedgerStorage` (read/write a
- * string). The browser uses the localStorage adapter; the server wallet can
- * adopt the same core with a SQLite adapter (Batch C). Every call re-reads
- * storage, so another tab's writes are seen. Cross-tab read-modify-write is
- * not locked (residual risk, documented in DECISIONS).
+ * Storage-agnostic: the core talks to an `EntryStore` (load/save a list of
+ * entries). The browser wraps a tiny string `LedgerStorage` (localStorage
+ * adapter) in `jsonEntryStore`; the server wallet uses a SQLite store
+ * (`server-ledger.ts`, Batch C). Every call re-reads storage, so another tab's
+ * (or process's) writes are seen. Cross-tab read-modify-write is not locked in
+ * the browser (residual risk, documented in DECISIONS); the server wraps every
+ * core call in an IMMEDIATE SQLite transaction.
  */
 
 export type SendState = "pending" | "held" | "live" | "confirmed" | "rejected" | "released";
-export type SendKind = "boot" | "consolidation";
+/**
+ * boot / consolidation: browser payments (client-boot.ts).
+ * free_boot / post_log: server-wallet payments (wallet.ts, Batch C).
+ */
+export type SendKind = "boot" | "consolidation" | "free_boot" | "post_log";
+
+const SEND_KINDS: ReadonlySet<string> = new Set(["boot", "consolidation", "free_boot", "post_log"]);
 
 export interface Outpoint {
   txid: string;
@@ -87,6 +95,17 @@ export interface SendEntry {
    */
   hadNonAnswer?: boolean;
   note?: string;
+  // ── Server-only fields (Batch C). The browser never sets them. ──
+  /** Who the payment is for: the booster's address (free_boot). */
+  actor?: string;
+  /** Opaque JSON fixed at build time (free_boot: the exact payouts to record). */
+  meta?: string;
+  /** Resend backoff: the server resolver does not re-send before this time (ms). */
+  nextSendAt?: number;
+  /** Consecutive resends that did not resolve the entry (drives the backoff). */
+  sendFailures?: number;
+  /** Sats this payment moves out of the wallet (outputs to others + fee). */
+  spendSats?: number;
 }
 
 export interface LedgerStorage {
@@ -143,7 +162,8 @@ function isValidEntry(e: unknown): e is SendEntry {
       (i) =>
         i && typeof (i as Outpoint).txid === "string" && typeof (i as Outpoint).vout === "number"
     ) &&
-    (o.kind === "boot" || o.kind === "consolidation") &&
+    typeof o.kind === "string" &&
+    SEND_KINDS.has(o.kind) &&
     typeof o.createdAt === "number" &&
     typeof o.lastSentAt === "number" &&
     typeof o.state === "string" &&
@@ -152,6 +172,66 @@ function isValidEntry(e: unknown): e is SendEntry {
 }
 
 // ── Storage adapters ─────────────────────────────────────────
+
+/**
+ * Entry-level storage seam. `load()` must be a FRESH read on every call;
+ * `save()` persists the given list. The JSON-string `LedgerStorage` is one
+ * implementation (`jsonEntryStore`); the server's SQLite store is another.
+ */
+export interface EntryStore {
+  load(): SendEntry[];
+  save(entries: SendEntry[]): void;
+}
+
+function isEntryStore(s: LedgerStorage | EntryStore): s is EntryStore {
+  return typeof (s as EntryStore).load === "function";
+}
+
+/**
+ * Wrap a string storage (localStorage, memory) as an EntryStore. Stored bytes
+ * stay `{ v: 1, entries }`. Corrupt JSON → empty, with the raw text kept aside
+ * (never destroyed).
+ */
+export function jsonEntryStore(storage: LedgerStorage): EntryStore {
+  const quarantine = (raw: string): void => {
+    // Keep the unreadable text aside so a human can recover it; the ledger
+    // continues empty rather than crashing every boost.
+    try {
+      storage.quarantine?.(raw);
+    } catch {
+      /* best effort */
+    }
+  };
+  return {
+    load(): SendEntry[] {
+      const raw = storage.read();
+      if (!raw) return [];
+      let parsed: unknown;
+      try {
+        parsed = JSON.parse(raw);
+      } catch {
+        quarantine(raw);
+        return [];
+      }
+      const list = Array.isArray(parsed)
+        ? parsed
+        : parsed &&
+            typeof parsed === "object" &&
+            Array.isArray((parsed as { entries?: unknown }).entries)
+          ? (parsed as { entries: unknown[] }).entries
+          : null;
+      if (!list) {
+        quarantine(raw);
+        return [];
+      }
+      // Keep every VALID entry even if some siblings are malformed.
+      return list.filter(isValidEntry);
+    },
+    save(entries: SendEntry[]): void {
+      storage.write(JSON.stringify({ v: 1, entries }));
+    },
+  };
+}
 
 export function memoryStorage(
   initial: string | null = null
@@ -202,49 +282,22 @@ export function localStorageAdapter(key: string = SEND_LEDGER_KEY): LedgerStorag
 // ── Ledger core ──────────────────────────────────────────────
 
 export class SendLedger {
+  private readonly store: EntryStore;
+
   constructor(
-    private readonly storage: LedgerStorage,
+    storage: LedgerStorage | EntryStore,
     private readonly now: () => number = () => Date.now()
-  ) {}
+  ) {
+    this.store = isEntryStore(storage) ? storage : jsonEntryStore(storage);
+  }
 
   /** Fresh read. Corrupt JSON → empty, but the raw text is preserved aside (never destroyed). */
   all(): SendEntry[] {
-    const raw = this.storage.read();
-    if (!raw) return [];
-    let parsed: unknown;
-    try {
-      parsed = JSON.parse(raw);
-    } catch {
-      this.quarantine(raw);
-      return [];
-    }
-    const list = Array.isArray(parsed)
-      ? parsed
-      : parsed &&
-          typeof parsed === "object" &&
-          Array.isArray((parsed as { entries?: unknown }).entries)
-        ? (parsed as { entries: unknown[] }).entries
-        : null;
-    if (!list) {
-      this.quarantine(raw);
-      return [];
-    }
-    // Keep every VALID entry even if some siblings are malformed.
-    return list.filter(isValidEntry);
-  }
-
-  private quarantine(raw: string): void {
-    // Keep the unreadable text aside so a human can recover it; the ledger
-    // continues empty rather than crashing every boost.
-    try {
-      this.storage.quarantine?.(raw);
-    } catch {
-      /* best effort */
-    }
+    return this.store.load();
   }
 
   private save(entries: SendEntry[]): void {
-    this.storage.write(JSON.stringify({ v: 1, entries }));
+    this.store.save(entries);
   }
 
   get(txid: string): SendEntry | undefined {
