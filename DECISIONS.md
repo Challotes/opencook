@@ -73,6 +73,17 @@ Raising the passphrase KDF from 100k to 600k PBKDF2-SHA256 iterations ships in *
 - **No upgrade-on-unlock (dropped from the fork).** The fork re-encrypted on unlock by rebuilding the store from a snapshot taken before an `await`, with no compare-and-swap. A restore or passphrase change in another tab during the derive would be overwritten (lost update), and the write's `storage` event signs other tabs out. Consequence: existing users stay at 100k after R2 until they change their passphrase, and files saved before R2 stay 100k. R2 protects new material only. A CAS-guarded upgrade could be an R3.
 - `fileVersion` stays 1. `identity.ts` and CSP are unchanged. The fork's unrelated `next.config.ts` `img-src https:` relaxation was dropped.
 
+## Review gates per kind of change (settled 2026-12-16, two-agent reviewed)
+
+Classify a change by the RISKIEST file it touches, not by its label.
+
+- **Money / keys / wallet** (`src/services/bsv/`, `src/services/fairness/`, boot-confirm, actions, identity UI): plan reviewed by an auditor BEFORE building, plus a plain-English summary for the owner; auditor reviews the finished code; full tests; owner backs up, approves the push, then does a live post + free boost + paid boost.
+- **Security config and the build/deploy pipeline** (`next.config.ts`, headers, rate limits, `Dockerfile`, `railway.toml`, seed script, env handling): short plan to an auditor BEFORE building (a loosened setting fails silently); line-by-line audit after.
+- **Dependency / framework updates:** the owner sees a five-line plan first (what changes, why, what could break, how we'd notice, how we undo it). A major jump, or any change to `@bsv/sdk` or `better-sqlite3`, gets the money process. After the build an auditor reads the lockfile diff (new packages, majors, install scripts, Linux native packages present).
+- **UX / copy:** design agreed with the owner; an auditor only if it touches sign-in, passphrase, recovery, or the post/boost buttons.
+- **Docs:** no gate beyond the personal-info and unbuilt-ideas check.
+- **Always:** an independent auditor reviews the finished diff before ANY push; one risky change per deploy, so a failure is attributable; after a push, confirm the deploy actually succeeded and check `/api/health` (Railway's own healthcheck is the static `/`, which can't see a bad database).
+
 ## CSP: 'unsafe-eval' in development only, strict gate (settled 2026-12-16)
 
 React's dev build uses `eval()`; the CSP without it pins the `next dev` error overlay open. `next.config.ts` adds `'unsafe-eval'` to `script-src` ONLY when `process.env.NODE_ENV === "development"` (exact match). Deliberately NOT `!== "production"` (which would also enable it for `test` and unset): the page holds the user's key in localStorage, so the gate fails closed. `src/lib/next-config.test.ts` pins the production CSP to the exact pre-change string. The production policy is unchanged (still `'unsafe-inline'`, no eval); nonce-based CSP remains the future full fix (SECURITY_AUDIT C1).
