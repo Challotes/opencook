@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { classifyBroadcast, isNetworkAccepted } from "./broadcast-outcome";
+import { classifyBroadcast, isNetworkAccepted, isReleasableRejection } from "./broadcast-outcome";
 
 const TXID_A = "a".repeat(64);
 const TXID_B = "b".repeat(64);
@@ -280,5 +280,53 @@ describe("classifyBroadcast — indeterminate", () => {
     expect(classifyBroadcast({ status: "error", code: "ERR_UNKNOWN" }).outcome).toBe(
       "indeterminate"
     );
+  });
+});
+
+describe("rejection kind (H2) — byte-intrinsic vs time/policy-dependent", () => {
+  it.each(["461", "463", "464"])("%s → rejected, byte-intrinsic", (code) => {
+    const c = classifyBroadcast({ status: "error", code, description: "x" });
+    expect(c.outcome).toBe("rejected");
+    expect(c.byteIntrinsic).toBe(true);
+    expect(isReleasableRejection(c, true)).toBe(true);
+  });
+
+  it.each(["MALFORMED", "INVALID"])("txStatus %s → byte-intrinsic", (txStatus) => {
+    const c = classifyBroadcast({ status: "error", code: "ERR", txStatus });
+    expect(c.outcome).toBe("rejected");
+    expect(c.byteIntrinsic).toBe(true);
+  });
+
+  it.each([
+    "465",
+    "467",
+    "468",
+    "469",
+    "471",
+    "472",
+    "473",
+    "474",
+  ])("%s → rejected, NOT byte-intrinsic: releasable only with no earlier non-answer", (code) => {
+    const c = classifyBroadcast({ status: "error", code, description: "policy" });
+    expect(c.outcome).toBe("rejected");
+    expect(c.byteIntrinsic).toBe(false);
+    expect(isReleasableRejection(c, false)).toBe(true);
+    expect(isReleasableRejection(c, true)).toBe(false);
+  });
+
+  it("a bare REJECTED status is not byte-intrinsic (unknown reason → keep reserved)", () => {
+    const c = classifyBroadcast({ status: "error", code: "REJECTED", description: "REJECTED" });
+    expect(c.outcome).toBe("rejected");
+    expect(c.byteIntrinsic).toBe(false);
+  });
+
+  it("an intrinsic status alongside a policy code is NOT byte-intrinsic", () => {
+    const c = classifyBroadcast({ status: "error", code: "465", txStatus: "INVALID" });
+    expect(c.outcome).toBe("rejected");
+    expect(c.byteIntrinsic).toBe(false);
+  });
+
+  it("isReleasableRejection is false for any non-rejected outcome", () => {
+    expect(isReleasableRejection(classifyBroadcast({ status: "success" }), false)).toBe(false);
   });
 });

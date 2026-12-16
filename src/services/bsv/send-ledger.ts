@@ -78,6 +78,14 @@ export interface SendEntry {
   nextConfirmAt?: number;
   /** Consecutive confirm POSTs answered without recording (drives the backoff). */
   confirmFailures?: number;
+  /**
+   * Set once ANY send of this tx got a non-answer (held / indeterminate /
+   * timeout), or a send's answer was lost (tab died while `pending`). From then
+   * on a time/policy-dependent rejection (465, 467–474) does NOT release the
+   * inputs — the same bytes may already be live — the entry stays held until
+   * the 24h bound. Byte-intrinsic rejections still release. (Phase 0, H2.)
+   */
+  hadNonAnswer?: boolean;
   note?: string;
 }
 
