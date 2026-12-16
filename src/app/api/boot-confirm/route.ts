@@ -1,5 +1,5 @@
 import { type NextRequest, NextResponse } from "next/server";
-import { recordArcResult } from "@/lib/arc-status-stats";
+import { recordArcClassified } from "@/lib/arc-status-stats";
 import { txFundedByPubkey } from "@/lib/boot-funding";
 import { bootConfirmMessage } from "@/lib/boot-message";
 import {
@@ -296,10 +296,12 @@ export async function POST(req: NextRequest) {
   try {
     const raw = await broadcastTx(parsed);
     classified = classifyBroadcast(raw);
-    recordArcResult("boot_confirm", raw); // LOG-ONLY (F1 evidence); never throws
   } catch (e) {
     classified = classifyBroadcast(e instanceof Error ? e : new Error(String(e)));
   }
+  // LOG-ONLY (F1 evidence); never throws. Outside the try so it can never turn
+  // an answer into "indeterminate"; same classified rule as the server sends.
+  recordArcClassified("boot_confirm", classified);
 
   if (!isNetworkAccepted(classified)) {
     const why = `${classified.code} ${classified.description}`.trim();

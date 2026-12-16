@@ -87,7 +87,12 @@ function observe(source: ArcStatusSource, status: string, attempt?: ArcSendAttem
   const s = state();
   bump(s.bySource[source], status);
   if (source === "server_send" && attempt) bump(s.serverSendByAttempt[attempt], status);
-  const obs: ArcStatusObservation = { source, status, ts: Date.now() };
+  // Rounded to the minute: /api/health may be public, so no exact send timing.
+  const obs: ArcStatusObservation = {
+    source,
+    status,
+    ts: Math.floor(Date.now() / 60_000) * 60_000,
+  };
   if (attempt) obs.attempt = attempt;
   s.recent.push(obs);
   if (s.recent.length > RECENT_MAX) s.recent.splice(0, s.recent.length - RECENT_MAX);
