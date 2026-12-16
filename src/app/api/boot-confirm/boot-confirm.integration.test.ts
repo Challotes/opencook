@@ -41,6 +41,7 @@ vi.mock("@/services/bsv/wallet", () => ({
 
 // ── Imports after mocks ───────────────────────────────────────────────────────
 
+import { __resetArcStatusForTests, arcStatusSnapshot } from "@/lib/arc-status-stats";
 import { bootConfirmMessage } from "@/lib/boot-message";
 import { db } from "@/lib/db";
 import { broadcastTx } from "@/services/bsv/broadcast";
@@ -635,6 +636,44 @@ describe("boot-confirm route — send-ledger outcomes (record only live txs)", (
     expect((await POST(makeRequest(body, ip()))).status).toBe(200);
     expect(countBootboard()).toBe(1);
     expect(countRows(txid)).toBe(2);
+  });
+
+  it("LOG-ONLY: the ARC re-broadcast's success txStatus is counted under boot_confirm; outcome unchanged", async () => {
+    __resetArcStatusForTests();
+    const log = vi.spyOn(console, "log").mockImplementation(() => {});
+    try {
+      // Non-success → not counted.
+      const held = await validBody();
+      vi.mocked(broadcastTx).mockResolvedValueOnce({
+        status: "error",
+        code: "SEEN_IN_ORPHAN_MEMPOOL",
+        description: "SEEN_IN_ORPHAN_MEMPOOL",
+      } as never);
+      expect((await POST(makeRequest(held.body, ip()))).status).toBe(202);
+      expect(arcStatusSnapshot().bySource.boot_confirm).toEqual({});
+
+      // SDK-shaped success: STORED is still recorded (classification unchanged).
+      const { txid, body } = await validBody();
+      vi.mocked(broadcastTx).mockResolvedValueOnce({
+        status: "success",
+        txid,
+        message: "STORED undefined",
+      } as never);
+      const res = await POST(makeRequest(body, ip()));
+      expect(res.status).toBe(200);
+      expect(countBootboard()).toBe(1);
+
+      const snap = arcStatusSnapshot();
+      expect(snap.bySource.boot_confirm).toEqual({ STORED: 1 });
+      expect(snap.bySource.server_send).toEqual({});
+      expect(snap.recent).toEqual([
+        { source: "boot_confirm", status: "STORED", ts: expect.any(Number) },
+      ]);
+      expect(JSON.stringify(snap)).not.toContain(txid);
+      expect(log).toHaveBeenCalledWith("OpenCook ARC status: boot_confirm STORED");
+    } finally {
+      log.mockRestore();
+    }
   });
 
   it("two concurrent confirms for the same txid → one record, the other a clean 409 (not 500)", async () => {

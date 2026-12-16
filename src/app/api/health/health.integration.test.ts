@@ -71,6 +71,41 @@ describe("health route — integration", () => {
     expect(body.dailySpend).toHaveProperty("spentSats");
   });
 
+  it("includes the LOG-ONLY arcStatus block: counters from both sources, no issue, ok unchanged", async () => {
+    const stats = await import("@/lib/arc-status-stats");
+    stats.__resetArcStatusForTests();
+    const log = vi.spyOn(console, "log").mockImplementation(() => {});
+    const txid = "e".repeat(64);
+    stats.recordArcResult(
+      "server_send",
+      { status: "success", txid, message: "SEEN_ON_NETWORK x" },
+      "first"
+    );
+    stats.recordArcResult("boot_confirm", { status: "success", txid, message: "STORED undefined" });
+    stats.recordArcResult("boot_confirm", { status: "error", code: "SEEN_IN_ORPHAN_MEMPOOL" });
+    log.mockRestore();
+
+    const { GET } = await import("./route");
+    const res = await GET(makeRequest(nextIp()));
+    const body = await res.json();
+
+    expect(res.status).toBe(200);
+    expect(body.ok).toBe(true);
+    expect(body.issues).toEqual([]);
+    expect(typeof body.arcStatus.since).toBe("number");
+    expect(body.arcStatus.bySource).toEqual({
+      server_send: { SEEN_ON_NETWORK: 1 },
+      boot_confirm: { STORED: 1 },
+    });
+    expect(body.arcStatus.recent).toHaveLength(2);
+    expect(body.arcStatus.recent[0]).toMatchObject({
+      source: "server_send",
+      status: "SEEN_ON_NETWORK",
+    });
+    expect(JSON.stringify(body.arcStatus)).not.toContain(txid);
+    expect(JSON.stringify(body)).not.toContain("1ServerWalletAddressForTest");
+  });
+
   it("reports wallet_low and 503 when balance is below alert threshold", async () => {
     const { GET } = await import("./route");
     const walletMod = await import("@/services/bsv/wallet");

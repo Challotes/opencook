@@ -84,6 +84,10 @@ Classify a change by the RISKIEST file it touches, not by its label.
 - **Docs:** no gate beyond the personal-info and unbuilt-ideas check.
 - **Always:** an independent auditor reviews the finished diff before ANY push; one risky change per deploy, so a failure is attributable; after a push, confirm the deploy actually succeeded and check `/api/health` (Railway's own healthcheck is the static `/`, which can't see a bad database).
 
+## ARC txStatus counters: the F1 evidence step (2026-12-16)
+
+Before F1 (only SEEN_ON_NETWORK / ACCEPTED_BY_NETWORK / MINED count as live) changes classification, log-only counters (`lib/arc-status-stats.ts`, `/api/health` `arcStatus`, one `OpenCook ARC status:` log line per success) record ARC's real synchronous txStatus mix on live server traffic for about a day; no behaviour change. Remove them once F1 ships.
+
 ## CSP: 'unsafe-eval' in development only, strict gate (settled 2026-12-16)
 
 React's dev build uses `eval()`; the CSP without it pins the `next dev` error overlay open. `next.config.ts` adds `'unsafe-eval'` to `script-src` ONLY when `process.env.NODE_ENV === "development"` (exact match). Deliberately NOT `!== "production"` (which would also enable it for `test` and unset): the page holds the user's key in localStorage, so the gate fails closed. `src/lib/next-config.test.ts` pins the production CSP to the exact pre-change string. The production policy is unchanged (still `'unsafe-inline'`, no eval); nonce-based CSP remains the future full fix (SECURITY_AUDIT C1).

@@ -19,6 +19,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 const { broadcastTx } = vi.hoisted(() => ({ broadcastTx: vi.fn() }));
 vi.mock("./broadcast", () => ({ broadcastTx }));
 
+import { __resetArcStatusForTests, arcStatusSnapshot } from "@/lib/arc-status-stats";
 import { db } from "@/lib/db";
 import { dailySpendStatus, postLogCostSats } from "@/lib/server-spend-budget";
 import { executeBoot } from "@/services/fairness/boot-orchestrator";
@@ -509,5 +510,71 @@ describe("resolver policy", () => {
       c1.close();
       for (const s of ["", "-wal", "-shm"]) fs.rmSync(file + s, { force: true });
     }
+  });
+});
+
+describe("ARC txStatus counters (LOG-ONLY, F1 evidence)", () => {
+  let log: ReturnType<typeof vi.spyOn>;
+  beforeEach(() => {
+    __resetArcStatusForTests();
+    log = vi.spyOn(console, "log").mockImplementation(() => {});
+  });
+
+  it("a first-send success is counted under server_send/first; outcome unchanged (live + recorded)", async () => {
+    addFunding(50_000);
+    const postId = insertPost();
+    broadcastTx.mockResolvedValue({ status: "success", txid: "", message: "STORED undefined" });
+
+    const r = await executeBoot(db, postId, BOOSTER, "anon_boost");
+    expect(r).toMatchObject({ success: true, isFree: true });
+    expect(count("SELECT COUNT(*) AS c FROM bootboard WHERE post_id = ?", postId)).toBe(1);
+
+    const s = arcStatusSnapshot();
+    expect(s.bySource.server_send).toEqual({ STORED: 1 });
+    expect(s.serverSendByAttempt.first).toEqual({ STORED: 1 });
+    expect(s.bySource.boot_confirm).toEqual({});
+    expect(log).toHaveBeenCalledWith("OpenCook ARC status: server_send STORED (first)");
+    expect(JSON.stringify(s)).not.toContain(SERVER_ADDR);
+  });
+
+  it("orphan then success in place → inplace_resend; held then resolver success → resolver_resend", async () => {
+    addFunding(50_000);
+    addFunding(40_000);
+    const p1 = insertPost();
+    broadcastTx.mockResolvedValueOnce(ORPHAN).mockResolvedValueOnce(SUCCESS);
+    const r1 = await executeBoot(db, p1, BOOSTER, "anon_boost");
+    expect(r1).toMatchObject({ success: true });
+
+    const p2 = insertPost();
+    broadcastTx.mockReset();
+    broadcastTx.mockResolvedValue(ORPHAN); // first + 1 in-place retry, both held
+    const r2 = await executeBoot(db, p2, BOOSTER_2, "anon_boost2");
+    expect(r2).toMatchObject({ indeterminate: true });
+    expect(arcStatusSnapshot().serverSendByAttempt.first).toEqual({});
+
+    broadcastTx.mockResolvedValue(SUCCESS);
+    await resolveServerSends(db);
+    expect(ledger().get(r2.txid as string)?.state).toBe("confirmed");
+
+    const s = arcStatusSnapshot();
+    expect(s.bySource.server_send).toEqual({ SEEN_ON_NETWORK: 2 });
+    expect(s.serverSendByAttempt).toEqual({
+      first: {},
+      inplace_resend: { SEEN_ON_NETWORK: 1 },
+      resolver_resend: { SEEN_ON_NETWORK: 1 },
+    });
+    expect(s.recent.map((o) => o.attempt)).toEqual(["inplace_resend", "resolver_resend"]);
+  });
+
+  it("non-success answers (orphan, already-known, timeout) are never counted", async () => {
+    addFunding(50_000);
+    const postId = insertPost();
+    broadcastTx.mockResolvedValue(ORPHAN);
+    const r = await executeBoot(db, postId, BOOSTER, "anon_boost");
+    broadcastTx.mockResolvedValue(ALREADY_KNOWN);
+    await resolveServerSends(db);
+    expect(ledger().get(r.txid as string)?.state).toBe("confirmed");
+    expect(arcStatusSnapshot().bySource.server_send).toEqual({});
+    expect(arcStatusSnapshot().recent).toEqual([]);
   });
 });

@@ -1,4 +1,5 @@
 import { type NextRequest, NextResponse } from "next/server";
+import { type ArcStatusSnapshot, arcStatusSnapshot } from "@/lib/arc-status-stats";
 import { db } from "@/lib/db";
 import { rateLimit } from "@/lib/rate-limit";
 import { dailySpendStatus } from "@/lib/server-spend-budget";
@@ -63,6 +64,13 @@ interface HealthSnapshot {
     remainingSats: number;
     ceilingReached: boolean;
   };
+  /**
+   * LOG-ONLY (F1 evidence step): ARC's synchronous txStatus mix on SUCCESS
+   * results since process start, per source (server_send / boot_confirm), plus
+   * the last 20 observations. Raises NO issue and never affects `ok`. No txids
+   * or addresses. Remove when F1 ships.
+   */
+  arcStatus: ArcStatusSnapshot;
 }
 
 let cached: { snap: HealthSnapshot; at: number } | null = null;
@@ -161,6 +169,7 @@ async function buildSnapshot(): Promise<HealthSnapshot> {
       remainingSats: spend.remainingSats,
       ceilingReached,
     },
+    arcStatus: arcStatusSnapshot(), // never throws; informational only
   };
 }
 

@@ -2,6 +2,15 @@
 
 > Short summaries of each working session. AI agents: add an entry before ending any significant session.
 
+## 2026-12-16 — ARC txStatus counters, log-only (branch `obs/arc-status-counts`)
+
+- **Category:** observability (F1 evidence step, auditor's required change #1). Built in the safe clone with dummy env. **Not pushed.** No behaviour change: `classifyBroadcast` untouched, no return value or control flow changed, browser and `send-flow.ts` untouched.
+- **Files:** `src/lib/broadcast-outcome.ts` (+ pure `arcTxStatus`), new `src/lib/arc-status-stats.ts` (processGlobal counters, last 20, one log line per success, never throws), instrumented `src/services/bsv/wallet.ts` (after `sendWithOrphanResend`; in-place resends counted via a new `onRetry` closure), `src/services/bsv/server-resolver.ts` (after `sendOnce` in `resendPass`), `src/app/api/boot-confirm/route.ts` (classified re-broadcast result, recorded after the try/catch), `src/app/api/health/route.ts` (`arcStatus` block, no issue).
+- **Tests:** unit 513 -> 535, integration 108 -> 113; existing classification tests unchanged. Lint, tsc, build (DB in-memory; non-existent `DATABASE_PATH` not created) clean.
+- **Audit:** SHIP; L1-L3 applied (boot-confirm uses the same classified rule, recorder moved out of the try, `recent[].ts` rounded to the minute).
+- **Known limits:** at every source, a success whose message contains "orphan" classifies `held` and is not counted (the SDK already maps orphans to error); "UNKNOWN" merges unparseable successes with ARC's real UNKNOWN status.
+- **Next:** auditor review of the diff, deploy on its own, read `/api/health` `arcStatus` + logs after ~1 day, then decide F1. Remove the counters when F1 ships.
+
 ## 2026-12-16 — Fork batch E: Next 16.5.2 + audit fix (branch `deps/batch-e-next-16.5.2`)
 
 - **Category:** dependency security patch + CSP tidy + build reproducibility. Built in the safe clone with dummy env. **Not pushed.**

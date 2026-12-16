@@ -24,6 +24,7 @@
  */
 
 import { type LockingScript, P2PKH, PrivateKey, SatoshisPerKilobyte, Transaction } from "@bsv/sdk";
+import { recordArcClassified } from "@/lib/arc-status-stats";
 import { processGlobal } from "@/lib/process-global";
 import { sendWithOrphanResend } from "./send-flow";
 import { outpointKey, type SendEntry } from "./send-ledger";
@@ -535,6 +536,7 @@ async function sendInner(
   }
 
   // ── 4. Broadcast (re-sending the SAME tx in place while ARC holds it). ──
+  let inPlaceResends = 0; // observability only (arc-status-stats)
   const classified = await sendWithOrphanResend(tx, "OpenCook wallet", {
     retries: _timing.orphanRetries,
     delayMs: _timing.orphanRetryDelayMs,
@@ -546,7 +548,14 @@ async function sendInner(
         console.error("OpenCook wallet: could not flag non-answer", err);
       }
     },
+    onRetry: () => {
+      inPlaceResends++;
+    },
   });
+  // LOG-ONLY (F1 evidence): ARC's txStatus on a success. Every earlier send in
+  // the loop above was `held` (never a success), so this final answer is the
+  // only success it can see. Never throws; changes nothing below.
+  recordArcClassified("server_send", classified, inPlaceResends > 0 ? "inplace_resend" : "first");
 
   // ── 5. Apply the shared outcome rules. ──
   let applied: ReturnType<ServerLedger["apply"]>;

@@ -1,4 +1,5 @@
 import { type NextRequest, NextResponse } from "next/server";
+import { recordArcClassified } from "@/lib/arc-status-stats";
 import { txFundedByPubkey } from "@/lib/boot-funding";
 import { bootConfirmMessage } from "@/lib/boot-message";
 import {
@@ -293,10 +294,14 @@ export async function POST(req: NextRequest) {
   // "held" is checked BEFORE conflict, and "missing inputs" is NOT a conflict.
   let classified: ClassifiedBroadcast;
   try {
-    classified = classifyBroadcast(await broadcastTx(parsed));
+    const raw = await broadcastTx(parsed);
+    classified = classifyBroadcast(raw);
   } catch (e) {
     classified = classifyBroadcast(e instanceof Error ? e : new Error(String(e)));
   }
+  // LOG-ONLY (F1 evidence); never throws. Outside the try so it can never turn
+  // an answer into "indeterminate"; same classified rule as the server sends.
+  recordArcClassified("boot_confirm", classified);
 
   if (!isNetworkAccepted(classified)) {
     const why = `${classified.code} ${classified.description}`.trim();

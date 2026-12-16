@@ -26,6 +26,7 @@
  */
 
 import { Transaction } from "@bsv/sdk";
+import { recordArcClassified } from "@/lib/arc-status-stats";
 import { db as defaultDb } from "@/lib/db";
 import { processGlobal } from "@/lib/process-global";
 import { recordFreeBoot } from "@/services/fairness/boot-orchestrator";
@@ -115,6 +116,7 @@ async function resendPass(ledger: ServerLedger, attempted: Set<string>): Promise
       // (crash mid-send) — that counts as a non-answer (H2).
       if (e.state === "pending" && !e.hadNonAnswer) ledger.update(e.txid, { hadNonAnswer: true });
       const c = await sendOnce(tx, { timeoutMs: _timing.resendTimeoutMs });
+      recordArcClassified("server_send", c, "resolver_resend"); // LOG-ONLY (F1 evidence)
       sent++;
       const answered = networkAnswered(c);
       if (answered) attempted.add(e.txid);
