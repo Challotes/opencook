@@ -3,6 +3,8 @@
 import { useCallback } from "react";
 import { bootPost } from "@/app/actions";
 import { useBootContext } from "@/contexts/BootContext";
+import { useIdentityContext } from "@/contexts/IdentityContext";
+import { freeBootMessage } from "@/lib/boot-message";
 import {
   clientSideBoot,
   consolidateUtxos,
@@ -50,7 +52,34 @@ export function useBoot(opts: UseBootOptions = {}) {
     dismissConsolidationWarning,
   } = useBootContext();
 
+  const { sign } = useIdentityContext();
+
   const isBooting = bootingPostId !== null;
+
+  /**
+   * Call bootPost with the booster's signature (H5: the server verifies it and
+   * derives the identity from it). If the server says our clock is off, re-sign
+   * ONCE with the server's time — nothing is spent on an AUTH_STALE refusal.
+   */
+  const signedBootPost = useCallback(
+    async (postId: number, address: string, name: string) => {
+      const call = async (ts: number) => {
+        const signed = await sign(freeBootMessage(postId, address, ts));
+        if (!signed) return null;
+        return bootPost(postId, address, name, {
+          pubkey: signed.pubkey,
+          ts,
+          signature: signed.signature,
+        });
+      };
+      const first = await call(Date.now());
+      if (first?.error === "AUTH_STALE" && typeof first.serverTime === "number") {
+        return call(first.serverTime);
+      }
+      return first;
+    },
+    [sign]
+  );
 
   /**
    * "Tap to retry" is only offered when the send ledger has NO unresolved
@@ -102,8 +131,24 @@ export function useBoot(opts: UseBootOptions = {}) {
       }, 8000);
 
       try {
-        // Try server-side boot first (handles free boots)
-        const result = await bootPost(postId, identity.address, identity.name);
+        // Try server-side boot first (handles free boots). Signed by the booter.
+        const result = await signedBootPost(postId, identity.address, identity.name);
+
+        if (!result) {
+          // Could not sign (identity locked mid-flow). Nothing was sent.
+          clearTimeout(extendedTimer);
+          clearTimeout(preparingTimer);
+          failBoot("Boot failed, tap to retry.");
+          return { success: false };
+        }
+
+        if (result.reload) {
+          // This tab predates the server it is talking to. Nothing was spent.
+          clearTimeout(extendedTimer);
+          clearTimeout(preparingTimer);
+          failBoot("Please reload the page.");
+          return { success: false };
+        }
 
         if (result.indeterminate) {
           // The server broadcast was sent but not confirmed (timeout, ARC orphan,
@@ -270,6 +315,7 @@ export function useBoot(opts: UseBootOptions = {}) {
     },
     [
       claimBoot,
+      signedBootPost,
       setStatus,
       releaseBoot,
       failBoot,

@@ -51,7 +51,10 @@ vi.mock("next/headers", () => ({
 
 // ── Imports after mocks ──────────────────────────────────────────────────────
 
+import { __resetBootAuthForTests } from "@/lib/boot-auth";
+import { freeBootMessage } from "@/lib/boot-message";
 import { db } from "@/lib/db";
+import { dailySpendStatus, FREE_BOOT_COST_SATS } from "@/lib/server-spend-budget";
 import { isServerSpendDisabled } from "@/services/bsv/wallet";
 import { executeBoot } from "@/services/fairness/boot-orchestrator";
 import { bootPost, createPost, getPosts } from "./actions";
@@ -301,11 +304,29 @@ describe("createPost — integration", () => {
   });
 });
 
+/** A booster identity + a signed bootPost call (H5: bootPost verifies the booster). */
+const BOOSTER = PrivateKey.fromRandom();
+const BOOSTER_ADDR = BOOSTER.toPublicKey().toAddress().toString();
+
+function bootAuth(postId: number, key = BOOSTER, ts = Date.now(), addr?: string) {
+  const a = addr ?? key.toPublicKey().toAddress().toString();
+  const sig = key.sign(Array.from(new TextEncoder().encode(freeBootMessage(postId, a, ts))));
+  return { pubkey: key.toPublicKey().toString(), ts, signature: sig.toDER("hex") as string };
+}
+
+let tsCounter = Date.now();
+function signedBootPost(postId: number, name: string) {
+  // A distinct ts per call — each tap signs a fresh authorization.
+  tsCounter += 1;
+  return bootPost(postId, BOOSTER_ADDR, name, bootAuth(postId, BOOSTER, tsCounter));
+}
+
 describe("bootPost — integration routing", () => {
   beforeEach(() => {
     truncateTables();
     vi.clearAllMocks();
     vi.mocked(isServerSpendDisabled).mockReturnValue(false);
+    __resetBootAuthForTests();
   });
 
   /** Insert a signed post and return its id + the creator's pubkey. */
@@ -333,7 +354,7 @@ describe("bootPost — integration routing", () => {
     const orig = process.env.SERVER_DAILY_SPEND_SATS;
     process.env.SERVER_DAILY_SPEND_SATS = "1"; // budget exhausted
     try {
-      const result = await bootPost(postId, "1BoosterAddress1Abc", "anon_bo01");
+      const result = await signedBootPost(postId, "anon_bo01");
       expect(result.requiresPayment).toBe(true);
       expect(result.bootPrice).toBeGreaterThan(0);
     } finally {
@@ -354,10 +375,14 @@ describe("bootPost — integration routing", () => {
       error: "Boost submitted but not yet confirmed",
     });
 
-    const result = await bootPost(postId, "1BoosterAddress1Abc", "anon_bo02");
+    const spentBefore = dailySpendStatus().spentSats;
+    const result = await signedBootPost(postId, "anon_bo02");
     expect(result.indeterminate).toBe(true);
     expect(result.isFree).toBe(true);
     expect(result.error).toBeUndefined();
+    // An indeterminate free boost (timeout / held / conflict) still counts
+    // against the daily server-spend ceiling (the tx may be on-chain).
+    expect(dailySpendStatus().spentSats - spentBefore).toBe(FREE_BOOT_COST_SATS);
   });
 
   it("FREE_GRANT_EXHAUSTED from executeBoot → requiresPayment with price", async () => {
@@ -371,7 +396,7 @@ describe("bootPost — integration routing", () => {
       error: "FREE_GRANT_EXHAUSTED",
     });
 
-    const result = await bootPost(postId, "1BoosterAddress1Abc", "anon_bo03");
+    const result = await signedBootPost(postId, "anon_bo03");
     expect(result.requiresPayment).toBe(true);
     expect(result.bootPrice).toBe(5000);
     expect(result.isFree).toBe(false);
@@ -388,9 +413,91 @@ describe("bootPost — integration routing", () => {
       recipients: 3,
     });
 
-    const result = await bootPost(postId, "1BoosterAddress1Abc", "anon_bo04");
+    const result = await signedBootPost(postId, "anon_bo04");
     expect(result.success).toBe(true);
     expect(result.isFree).toBe(true);
     expect(result.txid).toBe("freetxid_abc123");
+  });
+});
+
+describe("bootPost — booster signature (H5)", () => {
+  beforeEach(() => {
+    truncateTables();
+    vi.clearAllMocks();
+    vi.mocked(isServerSpendDisabled).mockReturnValue(false);
+    __resetBootAuthForTests();
+  });
+
+  function insertPost(): number {
+    const pk = PrivateKey.fromRandom().toPublicKey().toString();
+    const r = db
+      .prepare("INSERT INTO posts (content, author_name, signature, pubkey) VALUES (?,?,?,?)")
+      .run("bootable", "anon_h5h5", "fakesig", pk);
+    return r.lastInsertRowid as number;
+  }
+
+  const ok = {
+    success: true,
+    isFree: true,
+    txid: "freetxid_h5",
+    price: 1000,
+    recipients: 1,
+  } as const;
+
+  it("no signature (a pre-deploy tab) → reload, nothing executed", async () => {
+    const postId = insertPost();
+    const r = await bootPost(postId, BOOSTER_ADDR, "anon_h5a1");
+    expect(r.reload).toBe(true);
+    expect(r.error).toBe("RELOAD_REQUIRED");
+    expect(executeBoot).not.toHaveBeenCalled();
+  });
+
+  it("claiming another identity's address → refused, victim's grants untouched", async () => {
+    const postId = insertPost();
+    const victim = PrivateKey.fromRandom().toPublicKey().toAddress().toString();
+    // Attacker signs with their own key but names the victim.
+    const r = await bootPost(postId, victim, "anon_h5a2", bootAuth(postId, BOOSTER));
+    expect(r.error).toBe("Invalid signature");
+    expect(executeBoot).not.toHaveBeenCalled();
+    const g = db.prepare("SELECT COUNT(*) AS c FROM boot_grants").get() as { c: number };
+    expect(g.c).toBe(0);
+  });
+
+  it("valid signature → executeBoot runs for the VERIFIED address", async () => {
+    const postId = insertPost();
+    vi.mocked(executeBoot).mockResolvedValue({ ...ok });
+    const r = await bootPost(postId, BOOSTER_ADDR, "anon_h5a3", bootAuth(postId));
+    expect(r.success).toBe(true);
+    expect(executeBoot).toHaveBeenCalledWith(expect.anything(), postId, BOOSTER_ADDR, "anon_h5a3");
+  });
+
+  it("signature for a different post → refused", async () => {
+    const postId = insertPost();
+    const r = await bootPost(postId, BOOSTER_ADDR, "anon_h5a4", bootAuth(postId + 1));
+    expect(r.error).toBe("Invalid signature");
+    expect(executeBoot).not.toHaveBeenCalled();
+  });
+
+  it("stale timestamp → AUTH_STALE with serverTime, nothing executed", async () => {
+    const postId = insertPost();
+    const r = await bootPost(
+      postId,
+      BOOSTER_ADDR,
+      "anon_h5a5",
+      bootAuth(postId, BOOSTER, Date.now() - 10 * 60_000)
+    );
+    expect(r.error).toBe("AUTH_STALE");
+    expect(typeof r.serverTime).toBe("number");
+    expect(executeBoot).not.toHaveBeenCalled();
+  });
+
+  it("replaying the same signed authorization → refused the second time", async () => {
+    const postId = insertPost();
+    vi.mocked(executeBoot).mockResolvedValue({ ...ok });
+    const auth = bootAuth(postId);
+    expect((await bootPost(postId, BOOSTER_ADDR, "anon_h5a6", auth)).success).toBe(true);
+    const again = await bootPost(postId, BOOSTER_ADDR, "anon_h5a6", auth);
+    expect(again.error).toBe("Invalid signature");
+    expect(executeBoot).toHaveBeenCalledTimes(1);
   });
 });

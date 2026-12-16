@@ -1,6 +1,7 @@
 "use server";
 
 import { headers } from "next/headers";
+import { type BootAuth, verifyBootAuth } from "@/lib/boot-auth";
 import { screenContent } from "@/lib/content-filter";
 import { contentId } from "@/lib/content-id";
 import { db } from "@/lib/db";
@@ -320,12 +321,26 @@ export interface BootPostResult {
   // treat this as "submitted" and NOT offer a retry (a retry double-pays). No
   // `error` is set so the client doesn't show a failure/retry. Phase 2 Build A.
   indeterminate?: boolean;
+  // The request carried no booster signature — a tab loaded before this deploy.
+  // The client shows "Please reload the page." Nothing was spent.
+  reload?: boolean;
+  // Present with error "AUTH_STALE": the server clock, so a client whose clock
+  // is off can re-sign once with a corrected timestamp. Nothing was spent.
+  serverTime?: number;
 }
 
+/**
+ * Start a boost. Requires the booster's signature over
+ * `freeBootMessage(postId, boostedBy, auth.ts)` (lib/boot-message.ts): the
+ * server verifies it and requires the address DERIVED from the verified pubkey
+ * to equal `boostedBy`, so nobody can spend another identity's free grants (H5,
+ * same pattern as the paid /api/boot-confirm). Fresh within ±5 min, single-use.
+ */
 export async function bootPost(
   postId: number,
   boostedBy: string,
-  boostedByName: string
+  boostedByName: string,
+  auth?: BootAuth
 ): Promise<BootPostResult> {
   const start = performance.now();
 
@@ -336,13 +351,28 @@ export async function bootPost(
   if (typeof boostedByName !== "string" || boostedByName.trim().length === 0)
     return { processingMs: 0, error: "Invalid boostedByName" };
 
-  // 30 boots per minute per caller.
-  const rl = rateLimit(`bootPost:${boostedBy}`, { limit: 30, windowMs: 60_000 });
+  // Booster authentication — BEFORE anything that reads or spends a grant, the
+  // per-IP free-boost bucket, or the server wallet.
+  const verdict = await verifyBootAuth(postId, boostedBy, auth);
+  if (!verdict.ok) {
+    if (verdict.reason === "missing") {
+      return { processingMs: 0, error: "RELOAD_REQUIRED", reload: true };
+    }
+    if (verdict.reason === "stale") {
+      return { processingMs: 0, error: "AUTH_STALE", serverTime: Date.now() };
+    }
+    return { processingMs: 0, error: "Invalid signature" };
+  }
+  // From here on the identity is the VERIFIED one (equal to boostedBy).
+  const booster = verdict.address;
+
+  // 30 boots per minute per verified identity.
+  const rl = rateLimit(`bootPost:${booster}`, { limit: 30, windowMs: 60_000 });
   if (!rl.success) return { processingMs: 0, error: "Rate limit exceeded" };
 
   // Check whether the per-identity grant would make this boot free (server pays)
   // or paid (client must build tx).
-  const { isFree: grantAllowsFree, price: bootPrice } = getBootPriceForUser(db, boostedBy);
+  const { isFree: grantAllowsFree, price: bootPrice } = getBootPriceForUser(db, booster);
 
   // Per-IP cap on SERVER-FUNDED free boots — additive defense that STACKS WITH
   // the per-identity grant (whichever binds first wins). Only consult/consume
@@ -380,7 +410,7 @@ export async function bootPost(
   }
 
   // Free boot: server wallet pays, orchestrator handles the full workflow.
-  const result = await executeBoot(db, postId, boostedBy, boostedByName);
+  const result = await executeBoot(db, postId, booster, boostedByName);
 
   const processingMs = Math.round((performance.now() - start) * 100) / 100;
 
