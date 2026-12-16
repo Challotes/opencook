@@ -5,8 +5,21 @@ import { ensureServerSendsTable } from "./server-sends-schema";
 
 let db: ReturnType<typeof Database>;
 
+// `next build` evaluates route modules in several parallel worker processes to
+// collect page data. If they all open and migrate the SAME file they can
+// collide ("database is locked") even with busy_timeout, which failed a Railway
+// build on 2026-12-16. The build never needs real data (Railway's build machine
+// has no volume, and the ISR home page refetches within `revalidate` seconds of
+// start), so during the build each worker gets its own private in-memory DB.
+// Runtime (`next start`) and tests never set this phase, so they use the file.
+const IS_NEXT_BUILD = process.env.NEXT_PHASE === "phase-production-build";
+
 try {
-  db = new Database(process.env.DATABASE_PATH || path.join(process.cwd(), "local.db"));
+  db = new Database(
+    IS_NEXT_BUILD
+      ? ":memory:"
+      : process.env.DATABASE_PATH || path.join(process.cwd(), "local.db")
+  );
 } catch (err) {
   throw new Error(
     `OpenCook DB: failed to open local.db — ${err instanceof Error ? err.message : String(err)}`
