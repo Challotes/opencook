@@ -16,9 +16,7 @@ const IS_NEXT_BUILD = process.env.NEXT_PHASE === "phase-production-build";
 
 try {
   db = new Database(
-    IS_NEXT_BUILD
-      ? ":memory:"
-      : process.env.DATABASE_PATH || path.join(process.cwd(), "local.db")
+    IS_NEXT_BUILD ? ":memory:" : process.env.DATABASE_PATH || path.join(process.cwd(), "local.db")
   );
 } catch (err) {
   throw new Error(
