@@ -57,7 +57,7 @@ function FeedContent({
   initialBootboard: BootboardData;
 }) {
   const { identity, requestSaveRecovery } = useIdentityContext();
-  const { bootError } = useBootContext();
+  const { bootError, bootNotice } = useBootContext();
 
   // LIVE (newest, default) vs ORIGIN (oldest → read forward). `fading` drives the
   // cross-fade between them.
@@ -655,7 +655,7 @@ function FeedContent({
       {showFairness && <FairnessModal onClose={() => setShowFairness(false)} />}
 
       {/* Boot failure toast */}
-      <BootToast message={bootError} />
+      <BootToast message={bootError ?? bootNotice} tone={bootError ? "error" : "info"} />
 
       {/* iOS post-install ITP heads-up — fires once on first standalone launch
           (navigator.standalone === true). Mount point inside FeedContent

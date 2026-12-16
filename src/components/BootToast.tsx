@@ -5,6 +5,8 @@ import { useEffect, useState } from "react";
 interface BootToastProps {
   message: string | null;
   onRetry?: () => void;
+  /** "info" = quiet, non-error notice (e.g. a boost that is sent and confirming). */
+  tone?: "error" | "info";
 }
 
 /**
@@ -12,7 +14,7 @@ interface BootToastProps {
  * Slides up on mount, auto-dismisses after 5s.
  * Tap anywhere on the toast to retry.
  */
-export function BootToast({ message, onRetry }: BootToastProps) {
+export function BootToast({ message, onRetry, tone = "error" }: BootToastProps) {
   const [visible, setVisible] = useState(false);
 
   useEffect(() => {
@@ -28,8 +30,8 @@ export function BootToast({ message, onRetry }: BootToastProps) {
 
   return (
     <div
-      role="alert"
-      aria-live="assertive"
+      role={tone === "error" ? "alert" : "status"}
+      aria-live={tone === "error" ? "assertive" : "polite"}
       className={`fixed bottom-24 left-1/2 z-50 -translate-x-1/2 transition-all duration-300 ${
         visible ? "translate-y-0 opacity-100" : "translate-y-4 opacity-0"
       }`}
@@ -37,7 +39,9 @@ export function BootToast({ message, onRetry }: BootToastProps) {
       <button
         type="button"
         onClick={onRetry}
-        className="flex items-center gap-2 rounded-full border border-red-500/40 bg-zinc-900 px-4 py-2 text-sm text-red-400 shadow-lg hover:bg-zinc-800 transition-colors"
+        className={`flex items-center gap-2 rounded-full border bg-zinc-900 px-4 py-2 text-sm shadow-lg hover:bg-zinc-800 transition-colors ${
+          tone === "error" ? "border-red-500/40 text-red-400" : "border-amber-500/30 text-amber-300"
+        }`}
       >
         <svg
           width="14"
