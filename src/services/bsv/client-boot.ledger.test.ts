@@ -8,6 +8,7 @@
 
 import { P2PKH, PrivateKey, Transaction } from "@bsv/sdk";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { txFundedByPubkey } from "@/lib/boot-funding";
 
 // Hoisted so the SAME mock survives vi.resetModules() ("page reloads").
 const { broadcastTx } = vi.hoisted(() => ({ broadcastTx: vi.fn() }));
@@ -62,6 +63,8 @@ let storage: MemStorage;
 let wocUtxos: WocUtxo[];
 let txHex: Map<string, string>;
 let confirmCalls: Array<{ txid: string }>;
+/** Full bodies POSTed to boot-confirm (kept apart so confirmCalls stays txid-only). */
+let confirmBodies: Array<{ txid: string; rawTx: string; booterPubkey: string }>;
 let confirmStatus: number;
 /** Optional JSON body for boot-confirm responses (defaults to {success}). */
 let confirmBody: Record<string, unknown> | null;
@@ -80,6 +83,7 @@ function installFetch() {
     if (url.startsWith("/api/boot-confirm")) {
       const body = JSON.parse(String(init?.body));
       confirmCalls.push({ txid: body.txid });
+      confirmBodies.push(body);
       return new Response(JSON.stringify(confirmBody ?? { success: confirmStatus === 200 }), {
         status: confirmStatus,
       });
@@ -112,6 +116,12 @@ const ORPHAN = {
 };
 const SUCCESS = { status: "success", txid: "", message: "SEEN_ON_NETWORK" };
 
+function confirmBodyFor(txid: string): string {
+  const b = confirmBodies.find((x) => x.txid === txid);
+  if (!b) throw new Error(`no confirm body for ${txid}`);
+  return b.rawTx;
+}
+
 function inputsOf(tx: Transaction): string[] {
   return tx.inputs.map(
     (i) => `${i.sourceTXID ?? i.sourceTransaction?.id("hex")}:${i.sourceOutputIndex}`
@@ -124,6 +134,7 @@ beforeEach(() => {
   wocUtxos = [];
   txHex = new Map();
   confirmCalls = [];
+  confirmBodies = [];
   confirmStatus = 200;
   confirmBody = null;
   installFetch();
@@ -182,6 +193,45 @@ describe("client-boot + send ledger", () => {
     // Exactly one payment exists for post 2.
     expect(ledger.all().filter((e) => e.postId === 2)).toHaveLength(1);
   });
+
+  it("C3b: every confirm body the client posts passes the server's funding binding (fresh coin, 0-conf chained change, after consolidation)", async () => {
+    const { cb } = await loadModules();
+    vi.mocked(broadcastTx).mockResolvedValue(SUCCESS as never);
+    addFunding(50_000);
+
+    // 1) fresh confirmed coin; 2) chained on boost 1's 0-conf ledger change.
+    const r1 = await cb.clientSideBoot(WIF, ADDR, 31, SHARES, PRICE, undefined, undefined, "anon");
+    const r2 = await cb.clientSideBoot(WIF, ADDR, 32, SHARES, PRICE, undefined, undefined, "anon");
+    expect([r1.status, r2.status]).toEqual(["success", "success"]);
+
+    // 3) consolidation sweep of many small coins, then a boost on its change.
+    for (let i = 0; i < 6; i++) addFunding(400);
+    const c = await cb.consolidateUtxos(WIF, ADDR);
+    expect(c.status).toBe("success");
+    const r3 = await cb.clientSideBoot(WIF, ADDR, 33, SHARES, PRICE, undefined, undefined, "anon");
+    expect(r3.status).toBe("success");
+    // Sanity: the paths under test were really taken.
+    const ids = (t: string) =>
+      Transaction.fromHex(confirmBodyFor(t)).inputs.map((i) => i.sourceTXID);
+    for (const r of [r1, r2, r3]) await cb.postBootConfirm(r.txid as string);
+    expect(ids(r2.txid as string)).toContain(r1.txid);
+    expect(ids(r3.txid as string)).toContain(c.txid);
+
+    const posted = confirmBodies.filter((x) => [r1.txid, r2.txid, r3.txid].includes(x.txid));
+    expect(posted).toHaveLength(3);
+    for (const call of posted) {
+      expect(call.booterPubkey).toBe(KEY.toPublicKey().toString());
+      const tx = Transaction.fromHex(call.rawTx as string);
+      expect(tx.id("hex")).toBe(call.txid);
+      expect(txFundedByPubkey(tx, call.booterPubkey as string)).toBe(true);
+      // Every input (not just one) is unlocked by the identity key today.
+      expect(
+        tx.inputs.every((i) =>
+          txFundedByPubkey({ inputs: [i] } as never, KEY.toPublicKey().toString())
+        )
+      ).toBe(true);
+    }
+  }, 20_000);
 
   it("a second tap on a post with an unresolved send returns pending without building", async () => {
     const { cb } = await loadModules();
@@ -704,6 +754,8 @@ describe("client-boot + send ledger", () => {
     [404, { error: "Post not found" }],
     [422, { error: "Post is unsigned — cannot be booted" }],
     [422, { error: "Transaction does not meet the minimum boot payout", code: "BOOT_UNDERPAID" }],
+    [422, { error: "Transaction was not funded by the booter", code: "BOOT_NOT_FUNDED_BY_BOOTER" }],
+    [422, { error: "Transaction is not a boost payment", code: "BOOT_TX_IS_SERVER_TX" }],
   ] as const) {
     it(`M2: a deterministic ${status}${"code" in body ? ` ${body.code}` : ""} confirm refusal is terminal — unrecorded, inputs stay reserved, no more POSTs`, async () => {
       const { cb, sl } = await loadModules();

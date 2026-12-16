@@ -11,7 +11,15 @@
  * All BSV addresses are derived from real @bsv/sdk keys (never fake base58 strings).
  */
 
-import { P2PKH, PrivateKey, Transaction } from "@bsv/sdk";
+import {
+  type LockingScript,
+  OP,
+  P2PKH,
+  PrivateKey,
+  Script,
+  Transaction,
+  UnlockingScript,
+} from "@bsv/sdk";
 import { NextRequest } from "next/server";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
@@ -67,6 +75,7 @@ function truncateTables() {
   db.exec("DELETE FROM payouts");
   db.exec("DELETE FROM bootboard");
   db.exec("DELETE FROM boot_grants");
+  db.exec("DELETE FROM server_sends");
   db.exec("DELETE FROM posts");
 }
 
@@ -250,11 +259,10 @@ describe("boot-confirm route — rejection paths", () => {
 
   it("returns 400 when hash(rawTx) !== claimed txid", async () => {
     const creatorKey = PrivateKey.fromRandom();
-    const booterKey = PrivateKey.fromRandom();
     const postId = insertSignedPost(creatorKey.toPublicKey().toString());
 
     const creatorAddr = creatorKey.toPublicKey().toAddress().toString();
-    const { txHex, txid } = await buildValidBootTx(TEST_PLATFORM_ADDR, creatorAddr);
+    const { txHex, txid, booterKey } = await buildValidBootTx(TEST_PLATFORM_ADDR, creatorAddr);
 
     // Tamper with rawTx by flipping the last byte → hash won't match claimed txid
     const lastByte = txHex.slice(-2);
@@ -362,10 +370,10 @@ describe("boot-confirm route — rejection paths", () => {
     vi.mocked(broadcastTx).mockResolvedValue(ARC_ALREADY_KNOWN as never);
 
     const creatorKey = PrivateKey.fromRandom();
-    const booterKey = PrivateKey.fromRandom();
     const creatorAddr = creatorKey.toPublicKey().toAddress().toString();
 
-    const { txHex, txid } = await buildValidBootTx(TEST_PLATFORM_ADDR, creatorAddr);
+    // The booter that FUNDED the tx confirms it (funding binding, C3b).
+    const { txHex, txid, booterKey } = await buildValidBootTx(TEST_PLATFORM_ADDR, creatorAddr);
 
     const sig = signBootMessage(booterKey, 999_999, txid);
     const req = makeRequest(
@@ -697,5 +705,350 @@ describe("boot-confirm route — send-ledger outcomes (record only live txs)", (
       { a: TEST_PLATFORM_ADDR, s: minPlatform + 100, t: "platform" },
     ]);
     expect(countBootboard()).toBe(1);
+  });
+});
+
+// ── Funding binding (SECURITY_AUDIT C3b): the booter's key must have signed ≥1 input ──
+
+/**
+ * Build + sign a tx whose inputs are each funded by (and unlocked with) the
+ * given keys, paying the given P2PKH outputs (+ an optional 0-sat OP_RETURN).
+ */
+async function buildTxFundedBy(
+  funders: PrivateKey[],
+  outputs: Array<{ address: string; sats: number }>,
+  opReturn = false
+) {
+  const p2pkh = new P2PKH();
+  const tx = new Transaction();
+  for (const key of funders) {
+    const addr = key.toPublicKey().toAddress().toString();
+    const sourceTx = new Transaction();
+    sourceTx.addOutput({ lockingScript: p2pkh.lock(addr), satoshis: 50_000 });
+    tx.addInput({
+      sourceTXID: sourceTx.id("hex"),
+      sourceOutputIndex: 0,
+      unlockingScriptTemplate: p2pkh.unlock(key),
+      sequence: 0xffffffff,
+      sourceTransaction: sourceTx,
+    });
+  }
+  for (const o of outputs) tx.addOutput({ lockingScript: p2pkh.lock(o.address), satoshis: o.sats });
+  if (opReturn) {
+    const s = new Script();
+    s.writeOpCode(OP.OP_FALSE);
+    s.writeOpCode(OP.OP_RETURN);
+    s.writeBin(Array.from(new TextEncoder().encode('{"app":"opencook","type":"post"}')));
+    tx.addOutput({ lockingScript: s as unknown as LockingScript, satoshis: 0 });
+  }
+  await tx.sign();
+  return { tx, txid: tx.id("hex") as string, txHex: tx.toHex() };
+}
+
+describe("boot-confirm route — funding binding (booter must fund the tx)", () => {
+  let ipN = 0;
+  const ip = () => `172.31.7.${++ipN}`;
+  const minPlatform = Math.floor(FAIRNESS_CONFIG.bootPriceFloor * FAIRNESS_CONFIG.platformCut) - 2;
+
+  beforeEach(() => {
+    truncateTables();
+    vi.clearAllMocks();
+    vi.mocked(getServerAddress).mockReturnValue(TEST_PLATFORM_ADDR);
+    vi.mocked(broadcastTx).mockResolvedValue(ARC_ALREADY_KNOWN as never);
+  });
+
+  const countAll = () => ({
+    payouts: (db.prepare("SELECT COUNT(*) AS n FROM payouts").get() as { n: number }).n,
+    bootboard: (db.prepare("SELECT COUNT(*) AS n FROM bootboard").get() as { n: number }).n,
+    grants: (db.prepare("SELECT COUNT(*) AS n FROM boot_grants").get() as { n: number }).n,
+  });
+
+  function confirmBody(
+    key: PrivateKey,
+    postId: number,
+    txid: string,
+    rawTx: string,
+    pubkeyOverride?: string
+  ) {
+    return {
+      postId,
+      txid,
+      rawTx,
+      booterPubkey: pubkeyOverride ?? key.toPublicKey().toString(),
+      signature: signBootMessage(key, postId, txid),
+      booterName: "anon_fund",
+    };
+  }
+
+  function newPost() {
+    const creatorKey = PrivateKey.fromRandom();
+    return {
+      creatorAddr: creatorKey.toPublicKey().toAddress().toString(),
+      postId: insertSignedPost(creatorKey.toPublicKey().toString()),
+    };
+  }
+
+  async function expectNotFunded(res: Response) {
+    expect(res.status).toBe(422);
+    expect((await res.json()).code).toBe("BOOT_NOT_FUNDED_BY_BOOTER");
+    expect(countAll()).toEqual({ payouts: 0, bootboard: 0, grants: 0 });
+    expect(vi.mocked(broadcastTx)).not.toHaveBeenCalled();
+  }
+
+  it("server post-anchor tx (server-funded: OP_RETURN + change) replayed by a stranger → 422, nothing written, no ARC call", async () => {
+    const { postId } = newPost();
+    const { txid, txHex } = await buildTxFundedBy(
+      [TEST_PLATFORM_KEY],
+      [{ address: TEST_PLATFORM_ADDR, sats: 49_000 }],
+      true
+    );
+    const attacker = PrivateKey.fromRandom();
+    await expectNotFunded(
+      await POST(makeRequest(confirmBody(attacker, postId, txid, txHex), ip()))
+    );
+  });
+
+  it("free-boost-shaped tx (server input → platform + creator) → 422 for a stranger AND for its real free booster", async () => {
+    const { postId, creatorAddr } = newPost();
+    const freeBooster = PrivateKey.fromRandom();
+    const { txid, txHex } = await buildTxFundedBy(
+      [TEST_PLATFORM_KEY],
+      [
+        { address: TEST_PLATFORM_ADDR, sats: 50 },
+        { address: creatorAddr, sats: 150 },
+        { address: TEST_PLATFORM_ADDR, sats: 49_000 },
+      ],
+      true
+    );
+    await expectNotFunded(
+      await POST(makeRequest(confirmBody(PrivateKey.fromRandom(), postId, txid, txHex), ip()))
+    );
+    await expectNotFunded(
+      await POST(makeRequest(confirmBody(freeBooster, postId, txid, txHex), ip()))
+    );
+  });
+
+  it("victim's paid boost (funded by key A) confirmed by key B → 422; A's own confirm still records and credits A (C3 residual closed)", async () => {
+    const { postId, creatorAddr } = newPost();
+    const victim = PrivateKey.fromRandom();
+    const victimAddr = victim.toPublicKey().toAddress().toString();
+    const { txid, txHex } = await buildTxFundedBy(
+      [victim],
+      [
+        { address: TEST_PLATFORM_ADDR, sats: minPlatform + 10 },
+        { address: creatorAddr, sats: 800 },
+        { address: victimAddr, sats: 48_000 },
+      ],
+      true
+    );
+    await expectNotFunded(
+      await POST(makeRequest(confirmBody(PrivateKey.fromRandom(), postId, txid, txHex), ip()))
+    );
+
+    vi.mocked(broadcastTx).mockResolvedValue(ARC_SUCCESS as never);
+    const ok = await POST(makeRequest(confirmBody(victim, postId, txid, txHex), ip()));
+    expect(ok.status).toBe(200);
+    const bb = db.prepare("SELECT boosted_by FROM bootboard").all() as Array<{
+      boosted_by: string;
+    }>;
+    expect(bb).toEqual([{ boosted_by: victimAddr }]);
+  });
+
+  it("happy path: single booter-funded input → 200; two booter-funded inputs → 200", async () => {
+    vi.mocked(broadcastTx).mockResolvedValue(ARC_SUCCESS as never);
+    const booter = PrivateKey.fromRandom();
+    const booterAddr = booter.toPublicKey().toAddress().toString();
+
+    const a = newPost();
+    const one = await buildTxFundedBy(
+      [booter],
+      [
+        { address: TEST_PLATFORM_ADDR, sats: minPlatform + 10 },
+        { address: a.creatorAddr, sats: 800 },
+        { address: booterAddr, sats: 48_000 },
+      ],
+      true
+    );
+    expect(
+      (await POST(makeRequest(confirmBody(booter, a.postId, one.txid, one.txHex), ip()))).status
+    ).toBe(200);
+
+    const b = newPost();
+    const two = await buildTxFundedBy(
+      [booter, booter],
+      [
+        { address: TEST_PLATFORM_ADDR, sats: minPlatform + 10 },
+        { address: b.creatorAddr, sats: 800 },
+        { address: booterAddr, sats: 98_000 },
+      ],
+      true
+    );
+    expect(
+      (await POST(makeRequest(confirmBody(booter, b.postId, two.txid, two.txHex), ip()))).status
+    ).toBe(200);
+    expect(countAll().bootboard).toBe(2);
+  });
+
+  it("mixed inputs (one booter-funded, one foreign) → 200 (at least one input suffices)", async () => {
+    vi.mocked(broadcastTx).mockResolvedValue(ARC_SUCCESS as never);
+    const booter = PrivateKey.fromRandom();
+    const { postId, creatorAddr } = newPost();
+    const { txid, txHex } = await buildTxFundedBy(
+      [PrivateKey.fromRandom(), booter],
+      [
+        { address: TEST_PLATFORM_ADDR, sats: minPlatform + 10 },
+        { address: creatorAddr, sats: 800 },
+      ]
+    );
+    expect((await POST(makeRequest(confirmBody(booter, postId, txid, txHex), ip()))).status).toBe(
+      200
+    );
+  });
+
+  it("booter pubkey submitted in UPPERCASE hex still matches (case-insensitive)", async () => {
+    vi.mocked(broadcastTx).mockResolvedValue(ARC_SUCCESS as never);
+    const booter = PrivateKey.fromRandom();
+    const { postId, creatorAddr } = newPost();
+    const { txid, txHex } = await buildTxFundedBy(
+      [booter],
+      [
+        { address: TEST_PLATFORM_ADDR, sats: minPlatform + 10 },
+        { address: creatorAddr, sats: 800 },
+      ]
+    );
+    const upper = booter.toPublicKey().toString().toUpperCase();
+    expect(
+      (await POST(makeRequest(confirmBody(booter, postId, txid, txHex, upper), ip()))).status
+    ).toBe(200);
+  });
+
+  it("input unlock pushes the booter's UNCOMPRESSED pubkey → 422 (only the compressed key the credited address derives from counts)", async () => {
+    const booter = PrivateKey.fromRandom();
+    const { postId, creatorAddr } = newPost();
+    const tx = new Transaction();
+    const sourceTx = new Transaction();
+    sourceTx.addOutput({
+      lockingScript: new P2PKH().lock(booter.toPublicKey().toAddress().toString()),
+      satoshis: 50_000,
+    });
+    const unlock = new UnlockingScript();
+    unlock.writeBin(new Array(71).fill(0x30));
+    unlock.writeBin(booter.toPublicKey().encode(false) as number[]);
+    tx.addInput({
+      sourceTXID: sourceTx.id("hex"),
+      sourceOutputIndex: 0,
+      unlockingScript: unlock,
+      sequence: 0xffffffff,
+    });
+    tx.addOutput({
+      lockingScript: new P2PKH().lock(TEST_PLATFORM_ADDR),
+      satoshis: minPlatform + 10,
+    });
+    tx.addOutput({ lockingScript: new P2PKH().lock(creatorAddr), satoshis: 800 });
+    const txid = tx.id("hex") as string;
+    await expectNotFunded(
+      await POST(makeRequest(confirmBody(booter, postId, txid, tx.toHex()), ip()))
+    );
+  });
+
+  it.each([
+    ["empty unlocking script", () => new UnlockingScript()],
+    [
+      "single push (P2PK-style)",
+      () => {
+        const u = new UnlockingScript();
+        u.writeBin(new Array(71).fill(0x30));
+        return u;
+      },
+    ],
+    [
+      "opcodes only (OP_1 OP_1)",
+      () => {
+        const u = new UnlockingScript();
+        u.writeOpCode(OP.OP_1);
+        u.writeOpCode(OP.OP_1);
+        return u;
+      },
+    ],
+    [
+      "three pushes ending in the booter pubkey (multisig-ish)",
+      null, // built inline below (needs the booter key)
+    ],
+  ] as const)("malformed / non-P2PKH unlock (%s) → 422, never 500", async (_label, make) => {
+    const booter = PrivateKey.fromRandom();
+    const { postId, creatorAddr } = newPost();
+    const tx = new Transaction();
+    let unlock: UnlockingScript;
+    if (make) {
+      unlock = make();
+    } else {
+      unlock = new UnlockingScript();
+      unlock.writeOpCode(OP.OP_0);
+      unlock.writeBin(new Array(71).fill(0x30));
+      unlock.writeBin(booter.toPublicKey().encode(true) as number[]);
+    }
+    tx.addInput({
+      sourceTXID: "c".repeat(64),
+      sourceOutputIndex: 0,
+      unlockingScript: unlock,
+      sequence: 0xffffffff,
+    });
+    tx.addOutput({
+      lockingScript: new P2PKH().lock(TEST_PLATFORM_ADDR),
+      satoshis: minPlatform + 10,
+    });
+    tx.addOutput({ lockingScript: new P2PKH().lock(creatorAddr), satoshis: 800 });
+    const txid = tx.id("hex") as string;
+    await expectNotFunded(
+      await POST(makeRequest(confirmBody(booter, postId, txid, tx.toHex()), ip()))
+    );
+  });
+
+  // Defense-in-depth layer: even a tx the booter's key DID sign is refused if the
+  // server signed it (send ledger) or it anchors a post. Simulated here by a
+  // booter-funded tx whose txid is planted in server_sends / posts.tx_id.
+  async function boosterFundedTx() {
+    const booter = PrivateKey.fromRandom();
+    const { postId, creatorAddr } = newPost();
+    const built = await buildTxFundedBy(
+      [booter],
+      [
+        { address: TEST_PLATFORM_ADDR, sats: minPlatform + 10 },
+        { address: creatorAddr, sats: 800 },
+      ]
+    );
+    return { booter, postId, ...built };
+  }
+
+  it("txid present in server_sends → 422 BOOT_TX_IS_SERVER_TX, nothing written, no ARC call", async () => {
+    const { booter, postId, txid, txHex } = await boosterFundedTx();
+    db.prepare(
+      "INSERT INTO server_sends (txid, kind, state, post_id, address, raw_tx, inputs_json, created_at, last_sent_at) VALUES (?,?,?,?,?,?,?,?,?)"
+    ).run(
+      txid,
+      "post_log",
+      "live",
+      postId,
+      TEST_PLATFORM_ADDR,
+      txHex,
+      "[]",
+      Date.now(),
+      Date.now()
+    );
+    const res = await POST(makeRequest(confirmBody(booter, postId, txid, txHex), ip()));
+    expect(res.status).toBe(422);
+    expect((await res.json()).code).toBe("BOOT_TX_IS_SERVER_TX");
+    expect(countAll()).toEqual({ payouts: 0, bootboard: 0, grants: 0 });
+    expect(vi.mocked(broadcastTx)).not.toHaveBeenCalled();
+  });
+
+  it("txid equal to a posts.tx_id (incl. pre-ledger anchors) → 422 BOOT_TX_IS_SERVER_TX, nothing written", async () => {
+    const { booter, postId, txid, txHex } = await boosterFundedTx();
+    db.prepare("UPDATE posts SET tx_id = ? WHERE id = ?").run(txid, postId);
+    const res = await POST(makeRequest(confirmBody(booter, postId, txid, txHex), ip()));
+    expect(res.status).toBe(422);
+    expect((await res.json()).code).toBe("BOOT_TX_IS_SERVER_TX");
+    expect(countAll()).toEqual({ payouts: 0, bootboard: 0, grants: 0 });
+    expect(vi.mocked(broadcastTx)).not.toHaveBeenCalled();
   });
 });
