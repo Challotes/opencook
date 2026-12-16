@@ -2,6 +2,17 @@
 
 > Short summaries of each working session. AI agents: add an entry before ending any significant session.
 
+## 2026-12-16 — Retap guard removed; "no longer free → paid" confirmed (branch `chore/remove-retap-guard`)
+
+- **Category:** refactor (money path, removal only), docs.
+- **Owner decisions:**
+  - Confirmed that a boost no longer free when `executeBoot` runs routes to PAID. DECISIONS no longer marks this PENDING.
+  - Approved deleting the in-memory retap guard.
+- **Removed:** `src/lib/boost-retap-guard.ts` and its test. Also removed its uses in `actions.ts` `bootPost` (the ledger's `unresolvedFreeBoot` is now the only in-flight check) and in `server-resolver.ts` (the clear loop, and the now-unused `isFinal` import).
+- **Why it's safe:** every indeterminate free boost (`sendPayment` → `pending`) has a `server_sends` row, so the guard never blocked anything the ledger didn't. Its only distinct effect was bad: for up to one resolver tick, a REJECTED boost still answered "confirming".
+- **Tests:** dropped the guard's unit tests (4) and its process-global case. The `actions.integration.test.ts` retap block was folded into the ledger in-flight block, which gained two tests: "a different post isn't blocked" and "grants exhausted → paid, never blocked". Unit 441→436, integration 97→95. Lint and tsc are clean.
+- **Docs:** CLAUDE.md (key file removed, resolver and process-global lines), DECISIONS (guard removed, deviation confirmed), LAUNCH_CHECKLIST, ROADMAP.
+
 ## 2026-12-16 — Docs catch-up after the send-ledger work (docs only)
 
 - **Category:** documentation. No code changed.

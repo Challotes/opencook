@@ -336,7 +336,7 @@ A boost went out while ARC was holding its parent tx as an orphan; the old code 
 - [x] **Health fix** — true wallet balance (no double count) + one process-wide copy of server state (`process-global.ts`) so "spent today" counts — live 2026-12-16
 - [x] **Build fix** — in-memory DB during `next build` (parallel workers had locked the real file and failed the Railway deploy) + `db_in_memory` alarm — live 2026-12-16
 - [ ] Optional check: "spent today" on `/api/health` rises after the next post / free boost
-- [ ] Owner decisions: keep "a boost no longer free at send time goes to paid" (DECISIONS, PENDING); delete the now-backup `boost-retap-guard.ts`?
+- [x] Owner decisions (2026-12-16): a boost no longer free at send time goes to paid — CONFIRMED; the in-memory retap guard — REMOVED (the send ledger is the one in-flight check)
 - [ ] Deferred: opportunistic callers skip when the wallet is busy (free boosts can queue behind resolver work); test reset seams; DB-backed daily ceiling; BSV Broadcaster migration
 
 ## Next up (order agreed 2026-12-16)
