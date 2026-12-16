@@ -2,6 +2,25 @@
 
 > Short summaries of each working session. AI agents: add an entry before ending any significant session.
 
+## 2026-12-16 — boot-confirm funding binding (branch `fix/boot-confirm-booter-funded`)
+
+- **Category:** security fix (money path / fairness integrity). Severity MEDIUM. Owner-approved. New SECURITY_AUDIT entry C3b; it also closes C3-residual.
+- **Bug:** `/api/boot-confirm` recorded a paid boost for any network-accepted tx paying the server ≥ 48 sats, and the replay check covered `payouts` only. So anyone could confirm the server's own post-anchor or free-boost txs, a top-up, or another user's unrecorded boost under their own key. That gave them the Bootboard, fake payout rows and pool weight, and could silently steal credit for an in-flight free boost.
+- **Files:**
+  - `src/lib/boot-funding.ts` (new): a pure, never-throwing `txFundedByPubkey` / `inputPushesPubkey`.
+  - `src/app/api/boot-confirm/route.ts`: after the parse and before the post lookup, at least one input must be unlocked by the verified booter's compressed pubkey (422 `BOOT_NOT_FUNDED_BY_BOOTER`). A txid in `server_sends` or `posts.tx_id` → 422 `BOOT_TX_IS_SERVER_TX`. Nothing else in the route changed.
+- **Client:** no code change. `client-boot` already treats every 422 except legacy `TX_REJECTED` as terminal: it finalises the entry unrecorded and never rebuilds it.
+- **Tests:**
+  - `boot-funding.test.ts` (new, 10).
+  - `boot-confirm.integration.test.ts` +13: server anchor replay, free-boost-shaped tx (a stranger and the real free booster), the victim's boost confirmed by another key (then credited to the victim), happy path with 1 and 2 inputs, mixed inputs, uppercase pubkey hex, uncompressed pubkey, 4 malformed unlocks → 422 (not 500), and `server_sends` / `posts.tx_id` → 422 with nothing written and no ARC call. The new tests fail against the old route.
+  - Two existing fixtures confirmed with a key that never funded the tx; they now use the funding key.
+  - `client-boot.ledger.test.ts` +3: the two new 422 codes are terminal, and every confirm body the client builds passes the server check (fresh coin, 0-conf chained change, after consolidation).
+  - Totals: unit 436→449, integration 95→108. Lint and tsc are clean.
+- **Deferred:**
+  - `posts.tx_id` has no index, so the extra check scans posts. That is cheap at the current size, and confirms are rate-limited to 10/min/IP. Add `CREATE INDEX IF NOT EXISTS` later if posts grow large.
+  - A second, record-level check (the `boot_split` OP_RETURN `booter` equals the derived address) was not added. It trusts a self-declared field, and the input binding is stronger.
+- **Not pushed.**
+
 ## 2026-12-16 — Retap guard removed; "no longer free → paid" confirmed (branch `chore/remove-retap-guard`)
 
 - **Category:** refactor (money path, removal only), docs.
