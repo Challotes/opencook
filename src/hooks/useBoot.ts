@@ -106,16 +106,18 @@ export function useBoot(opts: UseBootOptions = {}) {
         const result = await bootPost(postId, identity.address, identity.name);
 
         if (result.indeterminate) {
-          // The server broadcast timed out — the free boot MAY have landed on-chain.
-          // Do NOT show a retry: a retry rebuilds a NEW tx and double-pays this post.
-          // Release quietly; the grant was already consumed server-side, and the
-          // feed poll surfaces the boot if it landed. See Phase 2 Build A.
+          // The server broadcast was sent but not confirmed (timeout, ARC orphan,
+          // unknown answer, conflict) — the free boost MAY be on-chain. Do NOT
+          // show a retry: a retry rebuilds a NEW tx and double-pays this post.
+          // Show the same quiet notice as a pending paid boost; the grant was
+          // already consumed server-side, and the feed poll surfaces the boost if
+          // it is recorded. Phase 2 Build A + Phase 0 hotfix.
           clearTimeout(extendedTimer);
           clearTimeout(preparingTimer);
           onFreeBootUsed?.();
           onBooted?.();
-          releaseBoot();
-          return { success: false };
+          noticeBoot(BOOST_CONFIRMING);
+          return { success: false, pending: true };
         }
 
         if (result.error) {
