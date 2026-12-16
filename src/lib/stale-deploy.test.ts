@@ -9,16 +9,37 @@ import {
   takeSkewDraft,
 } from "./stale-deploy";
 
-function stubBrowser() {
+function stubBrowser(opts: { blockedStorage?: boolean } = {}) {
   const store = new Map<string, string>();
   const reload = vi.fn();
-  vi.stubGlobal("sessionStorage", {
-    getItem: (k: string) => store.get(k) ?? null,
-    setItem: (k: string, v: string) => void store.set(k, v),
-    removeItem: (k: string) => void store.delete(k),
-  });
-  vi.stubGlobal("window", { location: { reload } });
-  return { reload };
+  const target = new EventTarget();
+  const win = {
+    name: "",
+    location: { reload },
+    dispatchEvent: (e: Event) => target.dispatchEvent(e),
+  };
+  vi.stubGlobal(
+    "sessionStorage",
+    opts.blockedStorage
+      ? {
+          getItem: () => {
+            throw new Error("blocked");
+          },
+          setItem: () => {
+            throw new Error("blocked");
+          },
+          removeItem: () => {
+            throw new Error("blocked");
+          },
+        }
+      : {
+          getItem: (k: string) => store.get(k) ?? null,
+          setItem: (k: string, v: string) => void store.set(k, v),
+          removeItem: (k: string) => void store.delete(k),
+        }
+  );
+  vi.stubGlobal("window", win);
+  return { reload, target, win };
 }
 
 describe("isLikelySkewError", () => {
@@ -116,20 +137,72 @@ describe("skew draft", () => {
 describe("refreshForNewVersion", () => {
   it("lets listeners save a draft before the reload happens", () => {
     vi.unstubAllGlobals();
-    stubBrowser();
+    const { target, reload } = stubBrowser();
     const order: string[] = [];
-    const target = new EventTarget();
-    const reload = vi.fn(() => order.push("reload"));
-    vi.stubGlobal("window", {
-      location: { reload },
-      dispatchEvent: (e: Event) => target.dispatchEvent(e),
-    });
+    reload.mockImplementation(() => order.push("reload"));
     target.addEventListener(BEFORE_RELOAD_EVENT, () => {
       order.push("save");
-      saveSkewDraft("half typed");
+      saveSkewDraft("half typed", "addr1");
     });
     refreshForNewVersion();
     expect(order).toEqual(["save", "reload"]);
-    expect(takeSkewDraft()).toBe("half typed");
+    expect(takeSkewDraft("addr1")).toBe("half typed");
+  });
+});
+
+describe("automatic reloads", () => {
+  beforeEach(() => vi.unstubAllGlobals());
+  it("fire the before-reload event too (so a half-typed post is saved)", () => {
+    vi.useFakeTimers();
+    const { target, reload } = stubBrowser();
+    const saved = vi.fn();
+    target.addEventListener(BEFORE_RELOAD_EVENT, saved);
+    expect(reloadForNewVersion(900)).toBe(true);
+    expect(saved).not.toHaveBeenCalled(); // fires at reload time, after the delay
+    vi.advanceTimersByTime(900);
+    expect(saved).toHaveBeenCalledTimes(1);
+    expect(reload).toHaveBeenCalledTimes(1);
+    vi.useRealTimers();
+  });
+  it("still loop-guards when sessionStorage is blocked (window.name fallback)", () => {
+    const { reload } = stubBrowser({ blockedStorage: true });
+    expect(reloadForNewVersion()).toBe(true);
+    expect(reloadForNewVersion()).toBe(false);
+    expect(reload).toHaveBeenCalledTimes(1);
+  });
+  it("does not clobber a window.name someone else set", () => {
+    const { win } = stubBrowser({ blockedStorage: true });
+    win.name = "my-app";
+    reloadForNewVersion();
+    expect(win.name).toBe("my-app");
+  });
+});
+
+describe("version ordering", () => {
+  it("shows the bar only when the server build is newer", () => {
+    expect(isNewVersionAvailable("-mxqkqj7m", "-mxqki39d")).toBe(true);
+    expect(isNewVersionAvailable("-mxqki39d", "-mxqkqj7m")).toBe(false); // old instance
+    expect(isNewVersionAvailable("abcd1234-mxqkqj7m", "-mxqki39d")).toBe(true);
+  });
+  it("falls back to inequality when ids are unparseable", () => {
+    expect(isNewVersionAvailable("!!", "??")).toBe(true);
+  });
+});
+
+describe("draft safety", () => {
+  beforeEach(() => vi.unstubAllGlobals());
+  it("is dropped for a different identity", () => {
+    stubBrowser();
+    saveSkewDraft("secret", "addrA");
+    expect(takeSkewDraft("addrB")).toBeNull();
+    expect(takeSkewDraft("addrA")).toBeNull(); // one-shot: already consumed
+  });
+  it("is dropped after 15 minutes", () => {
+    vi.useFakeTimers();
+    stubBrowser();
+    saveSkewDraft("old", "a");
+    vi.advanceTimersByTime(16 * 60_000);
+    expect(takeSkewDraft("a")).toBeNull();
+    vi.useRealTimers();
   });
 });

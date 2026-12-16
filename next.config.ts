@@ -2,8 +2,9 @@ import type { NextConfig } from "next";
 
 // Per-build identity, inlined into BOTH the server bundle (/api/posts reports it)
 // and the client bundle (compared against it) via `env`. A new deploy always
-// gets a new value — the commit SHA alone would not (server-action IDs change on
-// every rebuild, even of the same commit), so a build timestamp is appended.
+// gets a new value: the build timestamp is the real discriminator (server-action IDs
+// change on every rebuild, even of the same commit); the SHA part is cosmetic and
+// empty if the platform does not expose it at build time.
 // Dev/test: empty -> the "new version" bar is never shown. See lib/stale-deploy.ts.
 const BUILD_ID =
   process.env.NODE_ENV === "production"

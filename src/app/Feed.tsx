@@ -253,7 +253,7 @@ function FeedContent({
       if (page.length) lastOriginIdRef.current = page[page.length - 1].id;
     } catch (err) {
       // Stale bundle → refresh; any other failure is retried on the next sentinel hit.
-      handleSkew(err);
+      if (!handleSkew(err)) console.warn("[Feed] loading more posts failed:", err);
     } finally {
       fwdLoadingRef.current = false;
       setIsLoadingForward(false);
@@ -316,7 +316,7 @@ function FeedContent({
       });
       if (page.length < 100) setLiveHasMore(false); // last page → Genesis caps the top
     } catch (err) {
-      handleSkew(err);
+      if (!handleSkew(err)) console.warn("[Feed] loading older posts failed:", err);
     } finally {
       olderLoadingRef.current = false;
       setIsLoadingOlder(false);
@@ -369,7 +369,7 @@ function FeedContent({
       oldest = await getOldestPosts();
     } catch (err) {
       // Stale bundle → refresh; otherwise just un-fade and stay in LIVE.
-      handleSkew(err);
+      if (!handleSkew(err)) console.warn("[Feed] loading the oldest posts failed:", err);
       setFading(false);
       return;
     }
@@ -480,7 +480,6 @@ function FeedContent({
 
   return (
     <div className="flex flex-col h-[100dvh]">
-      <NewVersionBar serverVersion={serverVersion} />
       <Header
         isAtTop={isAtTop}
         genesisHydrated={genesisHydrated}
@@ -488,6 +487,9 @@ function FeedContent({
         onScrollToGenesis={handleGoOrigin}
         onOpenFairness={() => setShowFairness(true)}
       />
+
+      {/* Below Header (not above): Header owns the iOS safe-area-inset-top padding. */}
+      <NewVersionBar serverVersion={serverVersion} />
 
       {/* Pinned bootboard */}
       <div className="shrink-0 relative">

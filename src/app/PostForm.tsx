@@ -83,16 +83,22 @@ export function PostForm({
   // Restore a draft saved just before a stale-deploy reload (see performSubmit).
   // Reuses handleTranscript's append + native-input-event path so the send button
   // and counter pick it up.
+  // Only into an EMPTY box (never append to what the user typed since), only for
+  // the same identity, and only once the identity is known.
+  const address = identity?.address;
   useEffect(() => {
-    const draft = takeSkewDraft();
-    if (draft) handleTranscript(draft);
-  }, [handleTranscript]);
+    if (!address) return;
+    const draft = takeSkewDraft(address);
+    if (draft && !textareaRef.current?.value) handleTranscript(draft);
+  }, [address, handleTranscript]);
+  const addressRef = useRef(address);
+  addressRef.current = address;
 
   // The "new version" bar is about to reload: keep any half-typed post.
   useEffect(() => {
     const save = () => {
       const text = normalizePostContent(textareaRef.current?.value ?? "");
-      if (text) saveSkewDraft(text);
+      if (text) saveSkewDraft(text, addressRef.current);
     };
     window.addEventListener(BEFORE_RELOAD_EVENT, save);
     return () => window.removeEventListener(BEFORE_RELOAD_EVENT, save);
@@ -153,11 +159,14 @@ export function PostForm({
           // optimistic row, and refresh. If the loop guard blocks the reload, put
           // the text back in the box instead.
           if (!isLikelySkewError(err)) throw err;
-          saveSkewDraft(content);
           onPostRejected?.(tempId);
+          // The listener on BEFORE_RELOAD_EVENT only sees the (now empty) box, so
+          // save this post explicitly; if the reload is blocked, put it back
+          // (only into an empty box).
+          saveSkewDraft(content, currentIdentity.address);
           if (!handleSkew(err)) {
-            takeSkewDraft();
-            handleTranscript(content);
+            takeSkewDraft(currentIdentity.address);
+            if (!textareaRef.current?.value) handleTranscript(content);
           }
         }
       });
