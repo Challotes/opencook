@@ -9,6 +9,7 @@
 **File:** next.config.ts line 37
 **Risk:** XSS = instant key theft. Any injected script reads localStorage WIF.
 **Fix:** Removed unsafe-eval. unsafe-inline remains (needed for Next.js). Nonce-based CSP is the full fix (future).
+**Update 2026-12-16:** `'unsafe-eval'` is now allowed in `script-src` in DEVELOPMENT ONLY (React's dev build calls `eval()`; without it `next dev` throws on every page load). The gate is the strict `process.env.NODE_ENV === "development"` in `next.config.ts` (fail-closed: `test`/unset/`production` all get no eval). `src/lib/next-config.test.ts` asserts the production policy is byte-identical to the previously shipped string and that no other `NODE_ENV` value yields `unsafe-eval`. Production posture is unchanged.
 
 ### C2: WIF cached in JS module-scope variables
 **File:** src/services/bsv/identity.ts lines 39-45
