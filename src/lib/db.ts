@@ -13,6 +13,7 @@ let db: ReturnType<typeof Database>;
 // start), so during the build each worker gets its own private in-memory DB.
 // Runtime (`next start`) and tests never set this phase, so they use the file.
 const IS_NEXT_BUILD = process.env.NEXT_PHASE === "phase-production-build";
+if (IS_NEXT_BUILD) console.warn("OpenCook DB: in-memory (next build phase), not the real database");
 
 try {
   db = new Database(
