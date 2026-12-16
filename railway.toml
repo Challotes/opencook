@@ -1,6 +1,6 @@
 [build]
 builder = "nixpacks"
-buildCommand = "npm ci && npm run build"
+buildCommand = "npm install && npm run build"
 
 [deploy]
 # Railway runs startCommand WITHOUT a shell, so a compound "a; b" breaks (node
