@@ -154,6 +154,19 @@ describe("SendLedger — expiry and pruning", () => {
     expect(ledger.reservedOutpoints().has(outpointKey(tx(1001), 0))).toBe(true);
   });
 
+  it("expire(attempted) only expires entries attempted in this pass", () => {
+    const { ledger, advance } = setup();
+    ledger.add(entry(1));
+    ledger.add(entry(2));
+    ledger.setState(tx(2), "live");
+    advance(SEND_EXPIRY_MS + 1);
+    expect(ledger.expire(new Set())).toEqual([]);
+    expect(ledger.get(tx(1))?.state).toBe("pending");
+    expect(ledger.expire(new Set([tx(2)]))).toEqual([tx(2)]);
+    expect(ledger.get(tx(1))?.state).toBe("pending");
+    expect(ledger.get(tx(2))?.state).toBe("confirmed");
+  });
+
   it("prune never drops unresolved entries, however old", () => {
     const { ledger, advance } = setup();
     ledger.add(entry(1));

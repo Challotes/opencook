@@ -485,8 +485,25 @@ function applyOutcome(entry: SendEntry, c: ClassifiedBroadcast): AppliedOutcome 
         }
         return { kind: "pending", txid: ours[0].txid };
       }
+      // ARC conflict bodies (466 / "conflict") often carry NO competingTxs. If
+      // another of OUR payments spends any of the same coins, that payment is
+      // the competitor (two tabs, or a resend raced a rebuild) — follow it and
+      // never rebuild. Its state is NOT promoted to live (we have no proof it
+      // won); the resolver keeps re-sending it until the network answers.
+      const siblings = ledger.sharingInputs(entry.txid, entry.inputs);
+      if (siblings.length > 0) {
+        const follow =
+          siblings.find((o) => o.state === "live" || o.state === "confirmed") ?? siblings[0];
+        ledger.setState(entry.txid, "rejected", {
+          lastSentAt: now,
+          note: `conflict: shares inputs with own tx ${follow.txid}`,
+        });
+        return { kind: "pending", txid: follow.txid };
+      }
       // Spent by a tx we don't know (another device / wallet). The coin is gone:
-      // keep it out of selection, and do NOT rebuild automatically.
+      // keep it out of selection, do NOT rebuild automatically, and keep the
+      // post blocked from "tap to retry" for FOREIGN_CONFLICT_COOLDOWN_MS
+      // (SendLedger.isPostBlocked).
       ledger.setState(entry.txid, "rejected", {
         lastSentAt: now,
         keepInputsReserved: true,
@@ -559,10 +576,13 @@ function recordBeforeBroadcast(args: {
   }
 }
 
-/** Is there a signed boost for this post that hasn't resolved yet? (blocks "tap to retry") */
+/**
+ * Is there a signed boost for this post that hasn't resolved yet, or one that
+ * recently lost a conflict to an unknown tx? (blocks "tap to retry")
+ */
 export function hasUnresolvedSendForPost(postId: number): boolean {
   try {
-    return getSendLedger().hasUnresolvedForPost(postId);
+    return getSendLedger().isPostBlocked(postId);
   } catch {
     return false;
   }
@@ -622,11 +642,16 @@ export async function clientSideBoot(
     } catch (e) {
       console.warn("[clientSideBoot] pending-send resolve failed (continuing):", e);
     }
-    // Never build a second payment for a post that already has one in flight.
-    if (getSendLedger().hasUnresolvedForPost(postId)) {
-      const existing = getSendLedger()
-        .unresolved()
-        .find((e) => e.postId === postId);
+    // Never build a second payment for a post that already has one in flight
+    // (or that just lost a conflict to an unknown tx — cooldown).
+    if (getSendLedger().isPostBlocked(postId)) {
+      const existing =
+        getSendLedger()
+          .unresolved()
+          .find((e) => e.postId === postId) ??
+        getSendLedger()
+          .all()
+          .find((e) => e.postId === postId && e.state === "rejected" && e.keepInputsReserved);
       return { status: "pending", txid: existing?.txid };
     }
     return await _clientSideBootInner(
@@ -1053,9 +1078,9 @@ export type ConfirmOutcome =
   | "pending"
   /** Server's re-broadcast saw a conflict (409 TX_CONFLICT) — NO rebuild; resolver retries. */
   | "conflict"
-  /** Transient (429 / 5xx / network) — resolver retries later. */
+  /** Transient (429 / 5xx / network) or any refusing 4xx — resolver retries the same body later. */
   | "retry"
-  /** Terminal 4xx (bad body, post gone, underpaid) — stop retrying; tx stays spent. */
+  /** Entry was already finalised unrecorded (24h expiry). Never returned for a live entry. */
   | "failed"
   /** No stored confirm body for this txid. */
   | "missing";
@@ -1109,22 +1134,31 @@ async function _postBootConfirm(txid: string): Promise<ConfirmOutcome> {
   }
   if (res.status === 202) return "pending";
   if (res.status === 429 || res.status >= 500) return "retry";
-  // Other 4xx: the server will never accept this body. The tx itself is live
-  // (coins spent) — finalize without releasing its inputs.
-  console.error("[postBootConfirm] terminal confirm failure — not retrying:", res.status, data);
-  ledger.setState(txid, "confirmed", {
-    unrecorded: true,
-    note: `confirm ${res.status}: ${data.error ?? ""}`.slice(0, 200),
+  // Any other 4xx (incl. a legacy 422 TX_REJECTED): this entry is LIVE — the
+  // client saw the network accept it — so the money has moved. A server-side
+  // refusal can be wrong about that (its re-broadcast is plain hex and ARC may
+  // answer 460/401/404 for a live tx), and finalising here is "paid but never
+  // recorded". Keep the entry live and keep re-posting the SAME body; the 24h
+  // ledger expiry (after a final attempt) is the only thing that finalises it.
+  console.warn("[postBootConfirm] confirm refused — will retry same body later:", res.status, data);
+  ledger.update(txid, {
+    note: `confirm ${res.status}${data.code ? ` ${data.code}` : ""}: ${data.error ?? ""}`.slice(
+      0,
+      200
+    ),
   });
-  return "failed";
+  return "retry";
 }
 
 // ── Pending-send resolver ─────────────────────────────────────
 
 /**
- * Caller must hold the tx mutex. For every unresolved ledger entry: expire
- * (>24h), re-send pending/held ones byte-identically (EF hex — see below),
- * apply the classified outcome, and record live boosts once.
+ * Caller must hold the tx mutex. For every unresolved ledger entry: re-send
+ * pending/held ones byte-identically (EF hex — see below), apply the classified
+ * outcome, and record live boosts once. THEN apply the 24h expiry — only to
+ * entries attempted in this pass (M1: expiring first would release a payment
+ * the network now says is live, or write off a live boost as unrecorded
+ * without a single confirm attempt).
  *
  * Why EF: a held tx's parent is, by definition, not yet known to ARC. Plain hex
  * forces ARC to look the parent up; Extended Format (BRC-30) carries each
@@ -1134,8 +1168,12 @@ async function _postBootConfirm(txid: string): Promise<ConfirmOutcome> {
  */
 async function _resolveInner(): Promise<{ unresolved: number }> {
   const ledger = getSendLedger();
-  ledger.expire();
   ledger.prune();
+
+  /** txids re-sent / confirm-attempted (or unsendable) in THIS pass. */
+  const attempted = new Set<string>();
+  /** txids whose stored confirm body was POSTed in THIS pass. */
+  const confirmTried = new Set<string>();
 
   const { Transaction } = await getBsvSdk();
   for (const entry of ledger.unresolved()) {
@@ -1148,22 +1186,37 @@ async function _resolveInner(): Promise<{ unresolved: number }> {
       try {
         tx = e.ef ? Transaction.fromHexEF(e.ef) : Transaction.fromHex(e.rawTx);
       } catch (err) {
+        // Can never be sent — counts as attempted so the 24h bound still frees it.
+        attempted.add(e.txid);
         console.error("[resolvePendingSends] stored tx unparseable — leaving for expiry:", err);
         continue;
       }
       const classified = await sendOnce(tx);
+      attempted.add(e.txid);
       applyOutcome(e, classified);
     }
 
     const now = ledger.get(e.txid);
     if (now?.state === "live" && now.kind === "boot" && now.confirm) {
+      attempted.add(now.txid);
+      confirmTried.add(now.txid);
       await postBootConfirm(now.txid);
+    } else if (now?.state === "live") {
+      // Live without a confirm body: nothing to record; nothing more to try.
+      attempted.add(now.txid);
     }
   }
-  // Conflict-follow may have revived an entry to live after its turn passed.
+  // Conflict-follow may have revived an entry to live after its turn passed —
+  // every live boost gets at least one confirm POST before it can expire.
   for (const e of ledger.unresolved()) {
-    if (e.state === "live" && e.kind === "boot" && e.confirm) await postBootConfirm(e.txid);
+    if (e.state === "live" && e.kind === "boot" && e.confirm && !confirmTried.has(e.txid)) {
+      attempted.add(e.txid);
+      confirmTried.add(e.txid);
+      await postBootConfirm(e.txid);
+    }
   }
+  // 24h hard bound — AFTER the final re-send / confirm, attempted entries only.
+  ledger.expire(attempted);
   return { unresolved: ledger.unresolved().length };
 }
 

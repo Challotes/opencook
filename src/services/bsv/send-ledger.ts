@@ -85,6 +85,18 @@ export const SEND_LEDGER_KEY = "opencook_send_ledger_v1";
 export const SEND_EXPIRY_MS = 24 * 60 * 60 * 1000;
 /** How long FINAL entries are kept (competitor lookups, reserved spent inputs). */
 export const FINAL_RETENTION_MS = 24 * 60 * 60 * 1000;
+/**
+ * After a conflict with a tx we DON'T know, the post stays blocked from "tap to
+ * retry" this long. Why a cooldown (simplest safe option) rather than proving
+ * the coin was spent by a confirmed foreign tx: that proof needs a spend
+ * lookup WhatsOnChain lagged ~9 min on 2026-12-15, while the real danger — a
+ * second tab whose payment we haven't seen yet, or ARC naming no competitor —
+ * resolves within minutes (the other tab's ledger write lands BEFORE its
+ * broadcast; our resolver re-checks every ~60s). The coin itself stays
+ * reserved (`keepInputsReserved`) regardless, so a later retry can only use
+ * OTHER coins, and only after this window.
+ */
+export const FOREIGN_CONFLICT_COOLDOWN_MS = 10 * 60 * 1000;
 /** Max FINAL entries kept; unresolved entries are never evicted. */
 export const MAX_FINAL_ENTRIES = 100;
 
@@ -314,6 +326,41 @@ export class SendLedger {
     return this.all().some((e) => e.postId === postId && isUnresolved(e));
   }
 
+  /**
+   * "Tap to retry" must not build a new payment for this post: an unresolved
+   * send exists, OR a payment for it recently lost a conflict to an unknown tx
+   * (FOREIGN_CONFLICT_COOLDOWN_MS).
+   */
+  isPostBlocked(postId: number): boolean {
+    const t = this.now();
+    return this.all().some(
+      (e) =>
+        e.postId === postId &&
+        (isUnresolved(e) ||
+          (e.state === "rejected" &&
+            e.keepInputsReserved === true &&
+            t - e.lastSentAt < FOREIGN_CONFLICT_COOLDOWN_MS))
+    );
+  }
+
+  /**
+   * OTHER entries (pending / held / live / confirmed) that spend any of these
+   * outpoints — i.e. our own payments competing for the same coin. Used when a
+   * conflict answer carries no (matching) competingTxs.
+   */
+  sharingInputs(txid: string, inputs: Outpoint[]): SendEntry[] {
+    const want = new Set(inputs.map((i) => outpointKey(i.txid, i.vout)));
+    return this.all().filter(
+      (e) =>
+        e.txid !== txid &&
+        (e.state === "pending" ||
+          e.state === "held" ||
+          e.state === "live" ||
+          e.state === "confirmed") &&
+        e.inputs.some((i) => want.has(outpointKey(i.txid, i.vout)))
+    );
+  }
+
   /** Entries whose txid is in `txids` (any state). */
   findAny(txids: string[]): SendEntry[] {
     const want = new Set(txids.map((t) => t.toLowerCase()));
@@ -324,14 +371,22 @@ export class SendLedger {
    * 24h hard bound. pending/held that never went live → released (inputs
    * freed). live that never got recorded → confirmed + unrecorded (its inputs
    * are spent on-chain, so they stay reserved until pruned).
+   *
+   * `attempted` (the resolver always passes it): only entries the CALLER just
+   * re-sent / tried to confirm in this pass may expire. A user returning after
+   * >24h must get one final re-send (held → maybe live) and one final confirm
+   * POST (live → maybe recorded) before anything is released or written off as
+   * unrecorded — expiring first would release a live payment's coins or
+   * abandon a recordable boost. Without `attempted`, every old entry expires.
    * Returns the txids that changed.
    */
-  expire(): string[] {
+  expire(attempted?: ReadonlySet<string>): string[] {
     const t = this.now();
     const entries = this.all();
     const changed: string[] = [];
     for (const e of entries) {
       if (t - e.createdAt < SEND_EXPIRY_MS) continue;
+      if (attempted && !attempted.has(e.txid)) continue;
       if (e.state === "pending" || e.state === "held") {
         e.state = "released";
         e.note = "expired: never went live within 24h";

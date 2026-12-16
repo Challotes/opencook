@@ -63,6 +63,8 @@ let wocUtxos: WocUtxo[];
 let txHex: Map<string, string>;
 let confirmCalls: Array<{ txid: string }>;
 let confirmStatus: number;
+/** Optional JSON body for boot-confirm responses (defaults to {success}). */
+let confirmBody: Record<string, unknown> | null;
 
 function installFetch() {
   globalThis.fetch = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
@@ -78,7 +80,7 @@ function installFetch() {
     if (url.startsWith("/api/boot-confirm")) {
       const body = JSON.parse(String(init?.body));
       confirmCalls.push({ txid: body.txid });
-      return new Response(JSON.stringify({ success: confirmStatus === 200 }), {
+      return new Response(JSON.stringify(confirmBody ?? { success: confirmStatus === 200 }), {
         status: confirmStatus,
       });
     }
@@ -123,6 +125,7 @@ beforeEach(() => {
   txHex = new Map();
   confirmCalls = [];
   confirmStatus = 200;
+  confirmBody = null;
   installFetch();
   vi.mocked(broadcastTx).mockReset();
 });
@@ -239,7 +242,15 @@ describe("client-boot + send ledger", () => {
     const e = ledger.all()[0];
     expect(e.state).toBe("rejected");
     expect(ledger.reservedOutpoints().has(`${f.id("hex")}:0`)).toBe(true);
-    // Next attempt has no spendable coin → insufficient funds (not a rebuild from the same coin).
+    // Within the cooldown the post stays blocked: no build, no broadcast.
+    expect(cb.hasUnresolvedSendForPost(9)).toBe(true);
+    const blocked = await cb.clientSideBoot(WIF, ADDR, 9, SHARES, PRICE);
+    expect(blocked.status).toBe("pending");
+    expect(vi.mocked(broadcastTx)).toHaveBeenCalledTimes(1);
+    // After the cooldown: the coin is still reserved → insufficient funds (never
+    // a rebuild from the same coin).
+    ledger.update(e.txid, { lastSentAt: Date.now() - sl.FOREIGN_CONFLICT_COOLDOWN_MS - 1 });
+    expect(cb.hasUnresolvedSendForPost(9)).toBe(false);
     const r2 = await cb.clientSideBoot(WIF, ADDR, 9, SHARES, PRICE);
     expect(r2.status).toBe("insufficient_funds");
     expect(vi.mocked(broadcastTx)).toHaveBeenCalledTimes(1);
@@ -342,5 +353,155 @@ describe("client-boot + send ledger", () => {
     const r = await cb.clientSideBoot(WIF, ADDR, 41, SHARES, PRICE);
     expect(r.status).toBe("error");
     expect(vi.mocked(broadcastTx)).not.toHaveBeenCalled();
+  });
+
+  // ── Review fixes (2026-12-16) ───────────────────────────────
+
+  const TWO_DAYS = 2 * 24 * 60 * 60 * 1000;
+
+  it("M1: 2-day-old HELD entry that ARC now accepts → re-sent, confirmed and recorded (not released first)", async () => {
+    const { cb, sl } = await loadModules();
+    addFunding(50_000);
+    vi.mocked(broadcastTx).mockResolvedValue(ORPHAN as never);
+    const r = await cb.clientSideBoot(WIF, ADDR, 61, SHARES, PRICE);
+    expect(r.status).toBe("pending");
+    const ledger = sl.getSendLedger();
+    ledger.update(r.txid as string, {
+      createdAt: Date.now() - TWO_DAYS,
+      lastSentAt: Date.now() - TWO_DAYS,
+    });
+
+    vi.mocked(broadcastTx).mockResolvedValue(SUCCESS as never);
+    await cb.resolvePendingSends();
+    const resent = vi.mocked(broadcastTx).mock.calls.at(-1)?.[0] as Transaction;
+    expect(resent.id("hex")).toBe(r.txid);
+    expect(confirmCalls).toEqual([{ txid: r.txid }]);
+    const e = ledger.get(r.txid as string);
+    expect(e?.state).toBe("confirmed");
+    expect(e?.unrecorded).toBeFalsy();
+  });
+
+  it("M1: 2-day-old LIVE entry whose confirm now succeeds → recorded (not written off unrecorded)", async () => {
+    const { cb, sl } = await loadModules();
+    addFunding(50_000);
+    vi.mocked(broadcastTx).mockResolvedValue(SUCCESS as never);
+    const r = await cb.clientSideBoot(WIF, ADDR, 62, SHARES, PRICE);
+    expect(r.status).toBe("success");
+    const ledger = sl.getSendLedger();
+    expect(ledger.get(r.txid as string)?.state).toBe("live"); // confirm never posted
+    ledger.update(r.txid as string, { createdAt: Date.now() - TWO_DAYS });
+
+    await cb.resolvePendingSends();
+    expect(confirmCalls).toEqual([{ txid: r.txid }]);
+    const e = ledger.get(r.txid as string);
+    expect(e?.state).toBe("confirmed");
+    expect(e?.unrecorded).toBeFalsy();
+  });
+
+  it("M1: 2-day-old held entry still held after its final re-send → released (bound still holds)", async () => {
+    const { cb, sl } = await loadModules();
+    addFunding(50_000);
+    vi.mocked(broadcastTx).mockResolvedValue(ORPHAN as never);
+    const r = await cb.clientSideBoot(WIF, ADDR, 63, SHARES, PRICE);
+    const ledger = sl.getSendLedger();
+    ledger.update(r.txid as string, { createdAt: Date.now() - TWO_DAYS });
+    const calls0 = vi.mocked(broadcastTx).mock.calls.length;
+    await cb.resolvePendingSends();
+    expect(vi.mocked(broadcastTx).mock.calls.length - calls0).toBe(1); // final re-send happened
+    expect(ledger.get(r.txid as string)?.state).toBe("released");
+  });
+
+  it("M2: a live boost whose confirm answers 422 TX_REJECTED keeps retrying, then records", async () => {
+    const { cb, sl } = await loadModules();
+    addFunding(50_000);
+    vi.mocked(broadcastTx).mockResolvedValue(SUCCESS as never);
+    confirmStatus = 422;
+    confirmBody = { error: "Transaction was rejected by the network", code: "TX_REJECTED" };
+    const r = await cb.clientSideBoot(WIF, ADDR, 64, SHARES, PRICE);
+    expect(r.status).toBe("success");
+    expect(await cb.postBootConfirm(r.txid as string)).toBe("retry");
+    const ledger = sl.getSendLedger();
+    expect(ledger.get(r.txid as string)?.state).toBe("live");
+    expect(ledger.get(r.txid as string)?.unrecorded).toBeFalsy();
+    expect(cb.hasUnresolvedSends()).toBe(true);
+
+    // Other 4xx too.
+    confirmStatus = 404;
+    confirmBody = { error: "Post not found" };
+    await cb.resolvePendingSends();
+    expect(ledger.get(r.txid as string)?.state).toBe("live");
+
+    confirmStatus = 200;
+    confirmBody = null;
+    await cb.resolvePendingSends();
+    expect(ledger.get(r.txid as string)?.state).toBe("confirmed");
+    expect(ledger.get(r.txid as string)?.unrecorded).toBeFalsy();
+  });
+
+  it("M2: a live boost refused for 24h is finalised unrecorded only AFTER a final confirm attempt", async () => {
+    const { cb, sl } = await loadModules();
+    addFunding(50_000);
+    vi.mocked(broadcastTx).mockResolvedValue(SUCCESS as never);
+    confirmStatus = 422;
+    confirmBody = { code: "TX_REJECTED" };
+    const r = await cb.clientSideBoot(WIF, ADDR, 65, SHARES, PRICE);
+    const ledger = sl.getSendLedger();
+    ledger.update(r.txid as string, { createdAt: Date.now() - TWO_DAYS });
+    confirmCalls = [];
+    await cb.resolvePendingSends();
+    expect(confirmCalls).toEqual([{ txid: r.txid }]);
+    const e = ledger.get(r.txid as string);
+    expect(e?.state).toBe("confirmed");
+    expect(e?.unrecorded).toBe(true);
+    // Inputs stay reserved (the coins ARE spent).
+    for (const i of e?.inputs ?? []) {
+      expect(ledger.reservedOutpoints().has(`${i.txid}:${i.vout}`)).toBe(true);
+    }
+  });
+
+  it("M4: conflict with EMPTY competingTxs where another ledger entry shares the input → follows it, no rebuild", async () => {
+    const { cb, sl } = await loadModules();
+    const f = addFunding(50_000);
+    const fundingOutpoint = { txid: f.id("hex") as string, vout: 0 };
+    const siblingTxid = randomHex32();
+    // Another tab signs a payment from the SAME coin after our selection but
+    // before ARC answers us; ARC's 466 body names no competitor.
+    vi.mocked(broadcastTx).mockImplementation(async () => {
+      sl.getSendLedger().add({
+        txid: siblingTxid,
+        rawTx: "00",
+        address: ADDR,
+        inputs: [fundingOutpoint],
+        kind: "boot",
+        postId: 70,
+        state: "held",
+      });
+      return { status: "error", code: "466", description: "Conflicting tx found" } as never;
+    });
+    const r = await cb.clientSideBoot(WIF, ADDR, 70, SHARES, PRICE);
+    expect(r).toMatchObject({ status: "pending", txid: siblingTxid });
+    expect(vi.mocked(broadcastTx)).toHaveBeenCalledTimes(1); // no rebuild
+    const ledger = sl.getSendLedger();
+    const mine = ledger.all().find((e) => e.txid !== siblingTxid);
+    expect(mine?.state).toBe("rejected");
+    expect(mine?.note).toMatch(/own tx/);
+    // The sibling is NOT promoted to live without proof.
+    expect(ledger.get(siblingTxid)?.state).toBe("held");
+    expect(cb.hasUnresolvedSendForPost(70)).toBe(true);
+  });
+
+  it("M4: conflict with empty competingTxs and NO sharing entry → foreign; post blocked for the cooldown", async () => {
+    const { cb, sl } = await loadModules();
+    addFunding(50_000);
+    vi.mocked(broadcastTx).mockResolvedValue({
+      status: "error",
+      code: "466",
+      description: "Conflicting tx found",
+    } as never);
+    const r = await cb.clientSideBoot(WIF, ADDR, 71, SHARES, PRICE);
+    expect(r.status).toBe("broadcast_failed");
+    const e = sl.getSendLedger().all()[0];
+    expect(e.keepInputsReserved).toBe(true);
+    expect(cb.hasUnresolvedSendForPost(71)).toBe(true);
   });
 });
