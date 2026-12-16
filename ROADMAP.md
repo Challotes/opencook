@@ -345,6 +345,7 @@ A boost went out while ARC was holding its parent tx as an orphan; the old code 
    - [x] **R1 (read-both) built 2026-12-16** on branch `feat/pbkdf2-read-both`. Not pushed. Next: owner review, then the phone test, then merge and deploy.
    - [ ] R2 (write `enc2:` at 600k), 2–4 weeks after R1 is live, after a cheap-Android timing check.
 2. **Fork batch E — framework + security patches.** Next.js bump (regenerated lockfile), dependency audit fixes, dev-only CSP tidy, Dockerfile `npm ci`.
+   - [x] **Built 2026-12-16** on branch `deps/batch-e-next-16.5.2` (Next 16.5.2, `npm audit` 0, dev-only `unsafe-eval`). Audited. The `npm ci` build change was held back to ship as its own later deploy.
 3. **Contribution template repo** for other OpenCook projects.
 4. **Small fixes:** Genesis-button blank-feed bug; the deferred items above.
 

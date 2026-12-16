@@ -2,6 +2,17 @@
 
 > Short summaries of each working session. AI agents: add an entry before ending any significant session.
 
+## 2026-12-16 — Fork batch E: Next 16.5.2 + audit fix (branch `deps/batch-e-next-16.5.2`)
+
+- **Category:** dependency security patch + CSP tidy + build reproducibility. Built in the safe clone with dummy env. **Not pushed.**
+- **Commits (in order, each separately revertable):** Next 16.1.6 -> 16.5.2 exact pin (package.json + lockfile only); `npm audit fix` (lockfile only, no majors; vitest 4.1.12, vite 8.4.4); dev-only CSP `unsafe-eval` + `src/lib/next-config.test.ts`; `npm ci` in Dockerfile and `railway.toml` (own commit), then REVERTED on this branch to ship as a separate later deploy (one risky change per deploy; Railway builds from the Dockerfile per the 2026-08-11 entry, so the Dockerfile line is the live one); docs.
+- **Audit:** 10 vulnerabilities (2 critical, 4 high, 4 moderate; 7 in prod) before -> 0 after, prod and full.
+- **Tests:** unit 509 -> 513 (+4 new), integration 108/108, Biome clean, tsc clean, clean-room `npm ci --ignore-scripts` + `npm rebuild better-sqlite3` re-run green. Production CSP header is byte-identical to before and has no `unsafe-eval`.
+- **Build:** no new warnings; `OpenCook DB: in-memory (next build phase)` still printed by the static workers and a non-existent `DATABASE_PATH` was not created. Linux native packages (`@next/swc-linux-x64-gnu`, `@tailwindcss/oxide-linux-x64-gnu`, `lightningcss-linux-x64-gnu`, `@img/sharp-linux-x64`) still in the lockfile.
+- **Server-action origin check (the risk):** the Origin vs `x-forwarded-host`/Host comparison is unchanged between 16.1.6 and 16.5.2. The one behaviour change is that `Origin: null` is now rejected (was allowed with a warning). Proxy-style requests (Origin = public host, x-forwarded-host = public host, Host = internal) still pass. `allowedOrigins` NOT added: not needed.
+- **Ruled out / deferred:** `metadataBase` (no warning printed); bumping @bsv/sdk, better-sqlite3, react, typescript. (`.dockerignore` already exists.)
+- **Next:** code-auditor passed (SHIP AFTER FIXES; fixes applied), volume backup, deploy, then the post-deploy checks (health, post, free + paid boost, CSP header, Railway logs for server-action 500s / "does not match `origin`"). Later, separately: the `npm ci` build change.
+
 ## 2026-12-16 — Stale-deploy refresh (branch `fix/stale-page-refresh`)
 
 - **Category:** client fix + UX. Owner-approved. **Not pushed.**

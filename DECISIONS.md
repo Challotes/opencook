@@ -73,6 +73,10 @@ Raising the passphrase KDF from 100k to 600k PBKDF2-SHA256 iterations ships in *
 - **No upgrade-on-unlock (dropped from the fork).** The fork re-encrypted on unlock by rebuilding the store from a snapshot taken before an `await`, with no compare-and-swap. A restore or passphrase change in another tab during the derive would be overwritten (lost update), and the write's `storage` event signs other tabs out. Consequence: existing users stay at 100k after R2 until they change their passphrase, and files saved before R2 stay 100k. R2 protects new material only. A CAS-guarded upgrade could be an R3.
 - `fileVersion` stays 1. `identity.ts` and CSP are unchanged. The fork's unrelated `next.config.ts` `img-src https:` relaxation was dropped.
 
+## CSP: 'unsafe-eval' in development only, strict gate (settled 2026-12-16)
+
+React's dev build uses `eval()`; the CSP without it pins the `next dev` error overlay open. `next.config.ts` adds `'unsafe-eval'` to `script-src` ONLY when `process.env.NODE_ENV === "development"` (exact match). Deliberately NOT `!== "production"` (which would also enable it for `test` and unset): the page holds the user's key in localStorage, so the gate fails closed. `src/lib/next-config.test.ts` pins the production CSP to the exact pre-change string. The production policy is unchanged (still `'unsafe-inline'`, no eval); nonce-based CSP remains the future full fix (SECURITY_AUDIT C1).
+
 ## Stale-deploy handling: reload in action callers, banner on version mismatch (settled 2026-12-16)
 
 A tab/PWA left open across a deploy keeps the old bundle, and server-action IDs change on every build, so its action calls can never succeed again. Decisions:
