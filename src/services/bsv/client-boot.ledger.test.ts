@@ -557,6 +557,42 @@ describe("client-boot + send ledger", () => {
     expect(confirmCalls.map((c) => c.txid).sort()).toEqual([held.txid, live.txid].sort());
   });
 
+  for (const code of ["400", "401", "403", "404", "409", "413"]) {
+    it(`B1: a generic ${code} from ARC (outage / auth / moved endpoint) is NOT an answer — a >24h held entry stays held, its post stays blocked`, async () => {
+      const { cb, sl } = await loadModules();
+      addFunding(50_000);
+      vi.mocked(broadcastTx).mockResolvedValue(ORPHAN as never);
+      const held = await cb.clientSideBoot(WIF, ADDR, 95, SHARES, PRICE);
+      expect(held.status).toBe("pending");
+      const ledger = sl.getSendLedger();
+      ledger.update(held.txid as string, { createdAt: Date.now() - TWO_DAYS });
+      vi.mocked(broadcastTx).mockResolvedValue({
+        status: "error",
+        code,
+        description: "Unauthorized / not found",
+      } as never);
+      await cb.resolvePendingSends();
+      expect(ledger.get(held.txid as string)?.state).toBe("held");
+      expect(cb.hasUnresolvedSendForPost(95)).toBe(true);
+    });
+  }
+
+  it("B1: a tx-specific 460 from ARC IS an answer — a >24h held entry is released by the 24h bound", async () => {
+    const { cb, sl } = await loadModules();
+    addFunding(50_000);
+    vi.mocked(broadcastTx).mockResolvedValue(ORPHAN as never);
+    const held = await cb.clientSideBoot(WIF, ADDR, 96, SHARES, PRICE);
+    const ledger = sl.getSendLedger();
+    ledger.update(held.txid as string, { createdAt: Date.now() - TWO_DAYS });
+    vi.mocked(broadcastTx).mockResolvedValue({
+      status: "error",
+      code: "460",
+      description: "Not extended format / parent not found",
+    } as never);
+    await cb.resolvePendingSends();
+    expect(ledger.get(held.txid as string)?.state).toBe("released");
+  });
+
   it("M1: 429/5xx confirm answers are not 'answered' — a >24h live entry stays live", async () => {
     const { cb, sl } = await loadModules();
     addFunding(50_000);

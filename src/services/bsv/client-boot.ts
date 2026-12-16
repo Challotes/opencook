@@ -426,16 +426,19 @@ async function sendWithOrphanResend(
 
 /**
  * Did the network give a REAL answer about this tx? Anything but indeterminate
- * is one; an indeterminate with a structured HTTP 4xx (other than 408/429) is
- * one too — ARC answered about the tx (e.g. 460/462 forever for a tx whose
- * parent vanished), and the 24h bound must still be able to free it. Offline /
- * timeouts / 5xx (the SDK reports a thrown fetch as code "500") are not (M1).
+ * is one. Of the indeterminate answers, ONLY the tx-specific ARC codes 460/462
+ * count (ARC answered about the tx itself, e.g. forever for a tx whose parent
+ * vanished, and the 24h bound must still be able to free it). Generic 4xx
+ * (400/401/403/404/409/413/425 — auth, routing, policy, proxy) say nothing
+ * about the tx: an ARC outage or moved endpoint answering 401/404 to everything
+ * must NOT release a payment that may be live (that would unblock its post and
+ * let a retry pay twice). Offline / timeouts / 5xx (the SDK reports a thrown
+ * fetch as code "500") are not answers either (M1).
  */
 function networkAnswered(c: ClassifiedBroadcast): boolean {
   if (c.outcome !== "indeterminate") return true;
   const code = c.code.trim();
-  if (!/^4\d\d$/.test(code)) return false;
-  return code !== "408" && code !== "429";
+  return code === "460" || code === "462";
 }
 
 type AppliedOutcome =
