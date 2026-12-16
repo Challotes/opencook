@@ -1,7 +1,7 @@
 "use client";
 
 import { useState } from "react";
-import { isNewVersionAvailable } from "@/lib/stale-deploy";
+import { isNewVersionAvailable, refreshForNewVersion } from "@/lib/stale-deploy";
 
 /**
  * Thin in-flow bar (above the header, so it never covers the compose box) shown
@@ -20,7 +20,7 @@ export function NewVersionBar({ serverVersion }: { serverVersion: string | null 
     >
       <button
         type="button"
-        onClick={() => window.location.reload()}
+        onClick={refreshForNewVersion}
         className="flex-1 text-center text-amber-300 hover:text-amber-200 transition-colors"
       >
         New version available — tap to refresh

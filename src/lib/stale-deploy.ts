@@ -103,3 +103,12 @@ export function takeSkewDraft(): string | null {
     return null;
   }
 }
+
+/** Fired on window just before a USER-initiated refresh so a half-typed post can save its draft. */
+export const BEFORE_RELOAD_EVENT = "oc:before-reload";
+
+/** Refresh for a new version (user tapped the bar): let listeners save drafts, then reload. */
+export function refreshForNewVersion(): void {
+  window.dispatchEvent(new Event(BEFORE_RELOAD_EVENT));
+  window.location.reload();
+}

@@ -1,7 +1,9 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import {
+  BEFORE_RELOAD_EVENT,
   isLikelySkewError,
   isNewVersionAvailable,
+  refreshForNewVersion,
   reloadForNewVersion,
   saveSkewDraft,
   takeSkewDraft,
@@ -108,5 +110,26 @@ describe("skew draft", () => {
   it("is safe without sessionStorage", () => {
     expect(() => saveSkewDraft("x")).not.toThrow();
     expect(takeSkewDraft()).toBeNull();
+  });
+});
+
+describe("refreshForNewVersion", () => {
+  it("lets listeners save a draft before the reload happens", () => {
+    vi.unstubAllGlobals();
+    stubBrowser();
+    const order: string[] = [];
+    const target = new EventTarget();
+    const reload = vi.fn(() => order.push("reload"));
+    vi.stubGlobal("window", {
+      location: { reload },
+      dispatchEvent: (e: Event) => target.dispatchEvent(e),
+    });
+    target.addEventListener(BEFORE_RELOAD_EVENT, () => {
+      order.push("save");
+      saveSkewDraft("half typed");
+    });
+    refreshForNewVersion();
+    expect(order).toEqual(["save", "reload"]);
+    expect(takeSkewDraft()).toBe("half typed");
   });
 });

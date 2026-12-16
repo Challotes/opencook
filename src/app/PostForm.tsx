@@ -7,7 +7,12 @@ import { useIdentityContext } from "@/contexts/IdentityContext";
 import { useSkewReload } from "@/hooks/useSkewReload";
 import { useVoiceToText } from "@/hooks/useVoiceToText";
 import { MAX_POST_LENGTH, normalizePostContent } from "@/lib/post-content";
-import { isLikelySkewError, saveSkewDraft, takeSkewDraft } from "@/lib/stale-deploy";
+import {
+  BEFORE_RELOAD_EVENT,
+  isLikelySkewError,
+  saveSkewDraft,
+  takeSkewDraft,
+} from "@/lib/stale-deploy";
 import { AgentChat } from "./AgentChat";
 import { createPost } from "./actions";
 
@@ -82,6 +87,16 @@ export function PostForm({
     const draft = takeSkewDraft();
     if (draft) handleTranscript(draft);
   }, [handleTranscript]);
+
+  // The "new version" bar is about to reload: keep any half-typed post.
+  useEffect(() => {
+    const save = () => {
+      const text = normalizePostContent(textareaRef.current?.value ?? "");
+      if (text) saveSkewDraft(text);
+    };
+    window.addEventListener(BEFORE_RELOAD_EVENT, save);
+    return () => window.removeEventListener(BEFORE_RELOAD_EVENT, save);
+  }, []);
 
   // Refocus textarea after post completes
   const wasPendingRef = useRef(false);
