@@ -7,21 +7,37 @@
  *
  * Flow:
  * 1. Receive contributor shares (fetched by caller from /api/boot-shares)
- * 2. Fetch user's UTXOs from WhatsOnChain
+ * 2. Fetch user's UTXOs from WhatsOnChain (minus send-ledger reservations)
  * 3. Fetch source transaction hex for each UTXO from WhatsOnChain
  * 4. Build multi-output tx: one P2PKH per contributor + OP_RETURN metadata + change
- * 5. Sign with user's private key
- * 6. Broadcast via tx.broadcast() (SDK built-in ARC broadcaster)
- * 7. Return txid for caller to confirm with server
+ * 5. Sign with user's private key; sign the boot-confirm message for its txid
+ * 6. Write the payment to the SEND LEDGER (before broadcast — it now owns its coins)
+ * 7. Broadcast via ARC and classify the result (lib/broadcast-outcome.ts)
+ * 8. Return success / pending / failure — NEVER rebuild a signed payment
  *
- * Double-spend prevention:
- * - Promise-based mutex — only one clientSideBoot executes at a time
- * - Spent-set — tracks consumed UTXOs so stale WoC data is filtered out
- * - 0-conf chaining — change output from the last tx is immediately available
- *   as an input for the next, skipping the WoC fetch entirely when sufficient
+ * Double-spend prevention (DECISIONS.md "Send ledger: a signed payment owns its
+ * coins; never rebuild, resend the same tx"):
+ * - Promise-based mutex — only one payment builds/broadcasts at a time
+ * - Send ledger — every signed payment is recorded BEFORE broadcast; its inputs
+ *   are reserved (across reloads/tabs) until it resolves; held/indeterminate
+ *   payments are re-sent byte-identically by `resolvePendingSends()`, never rebuilt
+ * - 0-conf chaining — only the change of NETWORK-ACCEPTED payments (ledger
+ *   `spendableChange`) is chained on; never the change of a held tx
+ * - Spent-set — legacy secondary filter for stale WoC data
  */
 
 import { bootAuditPayload } from "@/lib/boot-audit";
+import { bootConfirmMessage } from "@/lib/boot-message";
+import { type ClassifiedBroadcast, classifyBroadcast } from "@/lib/broadcast-outcome";
+import { broadcastTx } from "./broadcast";
+import {
+  type BootConfirmBody,
+  getSendLedger,
+  isUnresolved,
+  outpointKey,
+  type SendEntry,
+  type SendKind,
+} from "./send-ledger";
 
 // ── Types ───────────────────────────────────────────────────
 
@@ -32,7 +48,19 @@ export interface BootShare {
 }
 
 export interface ClientBootResult {
-  status: "success" | "insufficient_funds" | "needs_consolidation" | "broadcast_failed" | "error";
+  /**
+   * `pending` = the payment is SIGNED and owned by the send ledger, but the
+   * network hasn't accepted it yet (orphan-held / unknown). It is NOT a failure
+   * and must NOT be retried by rebuilding — `resolvePendingSends()` re-sends the
+   * same bytes and records it once live. `txid` names the ledger payment.
+   */
+  status:
+    | "success"
+    | "pending"
+    | "insufficient_funds"
+    | "needs_consolidation"
+    | "broadcast_failed"
+    | "error";
   txid?: string;
   rawTx?: string;
   error?: string;
@@ -70,9 +98,24 @@ function getBsvSdk(): Promise<typeof import("@bsv/sdk")> {
   return _bsvSdkPromise;
 }
 
+// ── Timing (test seam) ──────────────────────────────────────
+
+const _timing = {
+  /** Delay between the short in-place orphan re-sends of the SAME tx. */
+  orphanRetryDelayMs: 1500,
+  /** In-place orphan re-sends before handing the payment to the resolver. */
+  orphanRetries: 3,
+};
+
+/** Test seam: shrink delays so scenario tests don't sleep. */
+export function __setClientBootTimingForTests(t: Partial<typeof _timing>): void {
+  Object.assign(_timing, t);
+}
+
 // ── Transaction Mutex ──────────────────────────────────────
-// Only one clientSideBoot call executes at a time. Others queue.
-// Same promise-chain pattern as the server wallet mutex.
+// Only one payment builds/broadcasts at a time (boots, consolidation, and the
+// pending-send resolver all share it). Same promise-chain pattern as the
+// server wallet mutex.
 
 let _txMutexChain: Promise<void> = Promise.resolve();
 
@@ -86,10 +129,10 @@ function acquireTxMutex(): Promise<() => void> {
   return ticket.then(() => release);
 }
 
-// ── Spent tracking & 0-conf chaining ───────────────────────
+// ── Spent tracking ─────────────────────────────────────────
 
-/** UTXOs consumed as inputs — blacklist for stale WoC data.
- *  Persisted to localStorage so it survives page refreshes. */
+/** UTXOs consumed by NETWORK-ACCEPTED txs — secondary blacklist for stale WoC
+ *  data. Persisted to localStorage. The send ledger is the primary guard. */
 const SPENT_STORAGE_KEY = "opencook_spent_utxos";
 
 function loadSpentSet(): Set<string> {
@@ -114,21 +157,41 @@ function saveSpentSet(spent: Set<string>): void {
 
 const _spent = loadSpentSet();
 
-/** Change outputs from recent broadcasts, immediately spendable */
-const _pendingChange: ClientUtxo[] = [];
-
 function utxoKey(txHash: string, txPos: number): string {
-  return `${txHash}:${txPos}`;
+  return outpointKey(txHash, txPos);
 }
 
 // ── WhatsOnChain helpers ────────────────────────────────────
 
+/** Ledger change of network-accepted payments, ready to chain on at 0-conf. */
+async function ledgerChangeUtxos(address: string): Promise<ClientUtxo[]> {
+  const { Transaction } = await getBsvSdk();
+  const out: ClientUtxo[] = [];
+  for (const c of getSendLedger().spendableChange(address)) {
+    if (_spent.has(utxoKey(c.txid, c.vout))) continue;
+    try {
+      out.push({
+        tx_hash: c.txid,
+        tx_pos: c.vout,
+        value: c.satoshis,
+        sourceTransaction: Transaction.fromHex(c.rawTx),
+      });
+    } catch {
+      /* unparseable stored tx — skip; WoC will list it once indexed */
+    }
+  }
+  return out;
+}
+
 async function fetchUtxos(address: string, neededSats?: number): Promise<ClientUtxo[]> {
-  // If pending change covers our needs, skip the WoC fetch entirely
-  if (neededSats !== undefined && _pendingChange.length > 0) {
-    const pendingTotal = _pendingChange.reduce((sum, u) => sum + u.value, 0);
-    if (pendingTotal >= neededSats) {
-      return [..._pendingChange];
+  // 0-conf chain from the LEDGER (survives reloads; never held change).
+  const chain = await ledgerChangeUtxos(address);
+
+  // If ledger change covers our needs, skip the WoC fetch entirely
+  if (neededSats !== undefined && chain.length > 0) {
+    const chainTotal = chain.reduce((sum, u) => sum + u.value, 0);
+    if (chainTotal >= neededSats) {
+      return chain;
     }
   }
 
@@ -139,35 +202,41 @@ async function fetchUtxos(address: string, neededSats?: number): Promise<ClientU
   const data = await res.json();
   // WoC returns null (not []) for addresses with no history at all
   if (!Array.isArray(data)) {
-    return [..._pendingChange];
+    return chain;
   }
 
   const wocUtxos = data as WocUtxo[];
 
-  // Deduplicate: pending change UTXOs take priority (they have sourceTransaction).
-  // Filter out spent UTXOs (blacklisted from prior successful broadcasts).
+  // Read reservations FRESH (another tab may have signed a payment).
+  const reserved = getSendLedger().reservedOutpoints();
+
+  // Deduplicate: ledger change takes priority (it has sourceTransaction).
+  // Filter out anything a signed payment owns (ledger) or a live tx spent (_spent).
   // No height filtering — at 100 sat/kb (GorillaPool's minimum), all txs confirm
   // in the next block. Filtering unconfirmed UTXOs actively harms UX by hiding
   // valid recently-received funds.
-  const pendingKeys = new Set(_pendingChange.map((u) => utxoKey(u.tx_hash, u.tx_pos)));
+  const chainKeys = new Set(chain.map((u) => utxoKey(u.tx_hash, u.tx_pos)));
   const filtered = wocUtxos.filter((u) => {
     const key = utxoKey(u.tx_hash, u.tx_pos);
-    return !pendingKeys.has(key) && !_spent.has(key);
+    return !chainKeys.has(key) && !_spent.has(key) && !reserved.has(key);
   });
 
-  // Clean up spent set: if WoC no longer returns a spent UTXO, it's confirmed spent
+  // Clean up the legacy spent set: if WoC no longer returns a spent UTXO it is
+  // mined-spent. NEVER drop a key the ledger still reserves — WoC lagged ~9 min
+  // behind a live tx on 2026-12-15, and dropping the guard re-exposed a coin a
+  // signed payment owned.
   const wocKeys = new Set(wocUtxos.map((u) => utxoKey(u.tx_hash, u.tx_pos)));
   let spentChanged = false;
   for (const spentKey of _spent) {
-    if (!wocKeys.has(spentKey)) {
+    if (!wocKeys.has(spentKey) && !reserved.has(spentKey)) {
       _spent.delete(spentKey);
       spentChanged = true;
     }
   }
   if (spentChanged) saveSpentSet(_spent);
 
-  // Merge pending change + filtered WoC, sort largest first
-  const all: ClientUtxo[] = [..._pendingChange, ...filtered];
+  // Merge ledger change + filtered WoC, sort largest first
+  const all: ClientUtxo[] = [...chain, ...filtered];
   all.sort((a, b) => b.value - a.value);
   return all;
 }
@@ -320,14 +389,259 @@ export function selectUtxos(
   return null; // Insufficient funds
 }
 
+// ── Send ledger helpers ─────────────────────────────────────
+
+type BsvTx = import("@bsv/sdk").Transaction;
+
+/** Broadcast, never throwing: a thrown network error is an `indeterminate` outcome. */
+async function sendOnce(tx: BsvTx): Promise<ClassifiedBroadcast> {
+  try {
+    return classifyBroadcast(await broadcastTx(tx));
+  } catch (e) {
+    return classifyBroadcast(e instanceof Error ? e : new Error(String(e)));
+  }
+}
+
+/**
+ * Broadcast a signed tx; while ARC holds it as an orphan, re-send the SAME tx a
+ * few times in place (cheap, idempotent). Whatever the outcome after that, the
+ * caller follows the ledger rules — never a rebuild.
+ */
+async function sendWithOrphanResend(
+  tx: BsvTx,
+  label: string,
+  onRetry?: () => void
+): Promise<ClassifiedBroadcast> {
+  let c = await sendOnce(tx);
+  for (let i = 0; i < _timing.orphanRetries && c.outcome === "held"; i++) {
+    console.log(
+      `[${label}] Parent in orphan mempool — re-sending same tx ${i + 1}/${_timing.orphanRetries}`
+    );
+    onRetry?.();
+    await new Promise((r) => setTimeout(r, _timing.orphanRetryDelayMs));
+    c = await sendOnce(tx);
+  }
+  return c;
+}
+
+/**
+ * Did the network give a REAL answer about this tx? Anything but indeterminate
+ * is one. Of the indeterminate answers, ONLY the tx-specific ARC codes 460/462
+ * count (ARC answered about the tx itself, e.g. forever for a tx whose parent
+ * vanished, and the 24h bound must still be able to free it). Generic 4xx
+ * (400/401/403/404/409/413/425 — auth, routing, policy, proxy) say nothing
+ * about the tx: an ARC outage or moved endpoint answering 401/404 to everything
+ * must NOT release a payment that may be live (that would unblock its post and
+ * let a retry pay twice). Offline / timeouts / 5xx (the SDK reports a thrown
+ * fetch as code "500") are not answers either (M1).
+ */
+function networkAnswered(c: ClassifiedBroadcast): boolean {
+  if (c.outcome !== "indeterminate") return true;
+  const code = c.code.trim();
+  return code === "460" || code === "462";
+}
+
+type AppliedOutcome =
+  | { kind: "live" }
+  | { kind: "pending"; txid: string }
+  | { kind: "rejected"; detail: string }
+  | { kind: "conflict_foreign"; detail: string };
+
+/**
+ * Apply a classified broadcast to a ledger entry. The ONLY place a payment's
+ * state changes on a broadcast answer (boots, consolidation, resolver).
+ */
+function applyOutcome(entry: SendEntry, c: ClassifiedBroadcast): AppliedOutcome {
+  const ledger = getSendLedger();
+  const now = Date.now();
+  switch (c.outcome) {
+    case "live":
+    case "already_known": {
+      // Consolidation has nothing to record → straight to confirmed.
+      ledger.setState(entry.txid, entry.kind === "boot" ? "live" : "confirmed", {
+        lastSentAt: now,
+      });
+      // Our OTHER unresolved payments spending any of the same coins can never
+      // confirm now (held-vs-held siblings: the first to go live wins). Their
+      // inputs shared with this one stay reserved via this live entry.
+      for (const o of ledger.sharingInputs(entry.txid, entry.inputs)) {
+        if (o.state === "pending" || o.state === "held") {
+          ledger.setState(o.txid, "rejected", {
+            lastSentAt: now,
+            note: `conflict: lost to own tx ${entry.txid}`,
+          });
+        }
+      }
+      for (const i of entry.inputs) _spent.add(utxoKey(i.txid, i.vout));
+      while (_spent.size > 500) {
+        const first = _spent.values().next().value;
+        if (first) _spent.delete(first);
+      }
+      saveSpentSet(_spent);
+      return { kind: "live" };
+    }
+    case "held":
+    case "indeterminate":
+      ledger.setState(entry.txid, "held", {
+        lastSentAt: now,
+        note: `${c.outcome}: ${c.code} ${c.description}`.trim().slice(0, 200),
+      });
+      return { kind: "pending", txid: entry.txid };
+    case "rejected":
+      ledger.setState(entry.txid, "rejected", {
+        lastSentAt: now,
+        note: `rejected: ${c.code} ${c.description}`.trim().slice(0, 200),
+      });
+      return { kind: "rejected", detail: `${c.code} ${c.description}`.trim() };
+    case "conflict": {
+      const ours = ledger.findAny(c.competingTxs).filter((e) => e.txid !== entry.txid);
+      if (ours.length > 0) {
+        // The competitor IS one of our own signed payments — follow it. It is in
+        // the mempool, so it is live: re-reserve its inputs and let the resolver
+        // record it. This entry is the dead duplicate. NEVER rebuild.
+        ledger.setState(entry.txid, "rejected", {
+          lastSentAt: now,
+          note: `conflict: lost to own tx ${ours[0].txid}`,
+        });
+        for (const o of ours) {
+          if (o.state !== "live" && o.state !== "confirmed") {
+            ledger.setState(o.txid, o.kind === "boot" ? "live" : "confirmed", {
+              lastSentAt: now,
+              note: "revived: seen as a competing tx in the mempool",
+            });
+          }
+        }
+        return { kind: "pending", txid: ours[0].txid };
+      }
+      // ARC conflict bodies (466 / "conflict") often carry NO competingTxs. If
+      // another of OUR payments spends any of the same coins, that payment is
+      // the competitor (two tabs, or a resend raced a rebuild) — never rebuild.
+      const siblings = ledger.sharingInputs(entry.txid, entry.inputs);
+      if (siblings.length > 0) {
+        const winner = siblings.find((o) => o.state === "live" || o.state === "confirmed");
+        if (winner) {
+          // A sibling is network-accepted → it won; this entry is the dead duplicate.
+          ledger.setState(entry.txid, "rejected", {
+            lastSentAt: now,
+            note: `conflict: shares inputs with own tx ${winner.txid}`,
+          });
+          return { kind: "pending", txid: winner.txid };
+        }
+        // Only pending/held siblings: ARC may call BOTH sides DOUBLE_SPEND until
+        // one mines, so THIS entry may be the winner. Stay held (inputs reserved,
+        // post blocked); the resolver re-sends both, the first to classify
+        // live/already_known wins and rejects the rest (live case above). Two
+        // siblings that never go live are both released by the 24h bound.
+        ledger.setState(entry.txid, "held", {
+          lastSentAt: now,
+          note: `conflict: shares inputs with own unresolved tx ${siblings[0].txid}`,
+        });
+        return { kind: "pending", txid: entry.txid };
+      }
+      // Spent by a tx we don't know (another device / wallet). The coin is gone:
+      // keep it out of selection, do NOT rebuild automatically, and keep the
+      // post blocked from "tap to retry" for FOREIGN_CONFLICT_COOLDOWN_MS
+      // (SendLedger.isPostBlocked).
+      ledger.setState(entry.txid, "rejected", {
+        lastSentAt: now,
+        keepInputsReserved: true,
+        note: `conflict: inputs spent elsewhere ${c.competingTxs.join(",")}`.slice(0, 300),
+      });
+      return { kind: "conflict_foreign", detail: `${c.code} ${c.description}`.trim() };
+    }
+  }
+}
+
+/** Sign the boot-confirm message for this txid (booter auth, SECURITY_AUDIT Step 7). */
+function buildBootConfirmBody(
+  privateKey: import("@bsv/sdk").PrivateKey,
+  postId: number,
+  txid: string,
+  rawTx: string,
+  booterName: string
+): BootConfirmBody {
+  const message = bootConfirmMessage(postId, txid);
+  const signature = privateKey
+    .sign(Array.from(new TextEncoder().encode(message)))
+    .toDER("hex") as string;
+  return {
+    postId,
+    txid,
+    rawTx,
+    booterPubkey: privateKey.toPublicKey().toString(),
+    signature,
+    booterName,
+  };
+}
+
+/** Record a signed payment in the ledger BEFORE broadcast. Returns null if it can't be persisted. */
+function recordBeforeBroadcast(args: {
+  tx: BsvTx;
+  address: string;
+  kind: SendKind;
+  inputs: Array<{ tx_hash: string; tx_pos: number }>;
+  changeIndex: number | null;
+  postId?: number;
+  confirm?: BootConfirmBody;
+}): SendEntry | null {
+  const { tx, address, kind, inputs, changeIndex, postId, confirm } = args;
+  const txid = tx.id("hex") as string;
+  let ef: string | undefined;
+  try {
+    ef = tx.toHexEF();
+  } catch {
+    ef = undefined; // every input has a sourceTransaction here, so this shouldn't happen
+  }
+  const changeSats = changeIndex === null ? 0 : (tx.outputs[changeIndex]?.satoshis ?? 0);
+  try {
+    return getSendLedger().add({
+      txid,
+      rawTx: tx.toHex(),
+      ef,
+      address,
+      inputs: inputs.map((u) => ({ txid: u.tx_hash, vout: u.tx_pos })),
+      change:
+        changeIndex !== null && changeSats > 0
+          ? { txid, vout: changeIndex, satoshis: changeSats }
+          : undefined,
+      postId,
+      kind,
+      confirm,
+    });
+  } catch (e) {
+    console.error("[send-ledger] could not record payment — NOT broadcasting:", e);
+    return null;
+  }
+}
+
+/**
+ * Is there a signed boost for this post that hasn't resolved yet, or one that
+ * recently lost a conflict to an unknown tx? (blocks "tap to retry")
+ */
+export function hasUnresolvedSendForPost(postId: number): boolean {
+  try {
+    return getSendLedger().isPostBlocked(postId);
+  } catch {
+    return false;
+  }
+}
+
+/** Any signed payment still pending / held / awaiting record? (drives the resolver poll) */
+export function hasUnresolvedSends(): boolean {
+  try {
+    return getSendLedger().unresolved().length > 0;
+  } catch {
+    return false;
+  }
+}
+
 // ── Main entry point ────────────────────────────────────────
 
 /**
- * Build, sign, and broadcast a boot transaction entirely in the browser.
+ * Build, sign, record, and broadcast a boot transaction entirely in the browser.
  *
- * Uses a mutex to serialize calls — rapid clicks queue up instead of
- * racing for the same UTXOs. After each broadcast, the change output
- * is tracked for 0-conf chaining so the next boot can execute immediately.
+ * Uses a mutex to serialize calls — rapid clicks queue up instead of racing for
+ * the same UTXOs. Unresolved earlier payments are re-sent first (same bytes).
  *
  * @param wif        - User's private key in WIF format
  * @param userAddress - User's BSV address (for change output)
@@ -337,6 +651,7 @@ export function selectUtxos(
  * @param onStatus   - Optional callback for status updates ("sending" | "retrying")
  * @param postCid    - Chain-reproducible id of the boosted post (see
  *   lib/content-id.ts); echoed into the boot audit record as post_cid.
+ * @param booterName - Display name stored in the pre-signed boot-confirm body.
  */
 export async function clientSideBoot(
   wif: string,
@@ -345,7 +660,8 @@ export async function clientSideBoot(
   shares: BootShare[],
   bootPriceSats: number,
   onStatus?: (status: "sending" | "retrying") => void,
-  postCid?: string
+  postCid?: string,
+  booterName?: string
 ): Promise<ClientBootResult> {
   // ── Validate inputs ─────────────────────────────────────
   const validationError = validateShares(shares, bootPriceSats);
@@ -357,6 +673,19 @@ export async function clientSideBoot(
   const release = await acquireTxMutex();
 
   try {
+    // Re-send earlier unresolved payments FIRST (same bytes). Their outcome can
+    // free coins (rejected), make change spendable (live), or keep them reserved.
+    try {
+      await _resolveInner();
+    } catch (e) {
+      console.warn("[clientSideBoot] pending-send resolve failed (continuing):", e);
+    }
+    // Never build a second payment for a post that already has one in flight
+    // (or that just lost a conflict to an unknown tx — cooldown).
+    const blocking = getSendLedger().blockingEntryForPost(postId);
+    if (blocking) {
+      return { status: "pending", txid: blocking.txid };
+    }
     return await _clientSideBootInner(
       wif,
       userAddress,
@@ -364,7 +693,8 @@ export async function clientSideBoot(
       shares,
       bootPriceSats,
       onStatus,
-      postCid
+      postCid,
+      booterName ?? userAddress
     );
   } finally {
     release();
@@ -380,8 +710,9 @@ async function _clientSideBootInner(
   postId: number,
   shares: BootShare[],
   bootPriceSats: number,
-  onStatus?: (status: "sending" | "retrying") => void,
-  postCid?: string
+  onStatus: ((status: "sending" | "retrying") => void) | undefined,
+  postCid: string | undefined,
+  booterName: string
 ): Promise<ClientBootResult> {
   try {
     const { Transaction, PrivateKey, P2PKH, Script, OP, SatoshisPerKilobyte } = await getBsvSdk();
@@ -396,8 +727,8 @@ async function _clientSideBootInner(
 
     onStatus?.("sending");
 
-    // ── Fetch UTXOs (with spent-filtering + pending change) ─
-    // Use a conservative worst-case estimate for the pending-change shortcut check:
+    // ── Fetch UTXOs (ledger reservations + spent filtering + ledger change) ─
+    // Use a conservative worst-case estimate for the ledger-change shortcut check:
     // MAX_CONSOLIDATION_INPUTS inputs, shares.length + 2 outputs (payouts + OP_RETURN + change)
     const outputCount = shares.length + 2; // contributor outputs + OP_RETURN + change
     const worstCaseFee = estimateFee(MAX_CONSOLIDATION_INPUTS, outputCount);
@@ -469,6 +800,7 @@ async function _clientSideBootInner(
         sourceTxs.push(...results);
       }
     } catch (e) {
+      // Nothing signed yet — safe to report as a plain failure.
       return {
         status: "broadcast_failed",
         error: `Failed to fetch source transactions: ${e instanceof Error ? e.message : String(e)}`,
@@ -533,123 +865,63 @@ async function _clientSideBootInner(
 
     // If the fee consumed all remaining funds the change output will have 0 sats.
     // A 0-sat output is non-standard on BSV — remove it to avoid broadcast rejection.
+    // (Removing an output after signing would invalidate SIGHASH_ALL signatures,
+    // so re-sign in that case.)
     let hasChangeOutput = true;
     const changeOutputAfterFee = tx.outputs[changeOutputIndex];
     if (!changeOutputAfterFee?.satoshis || changeOutputAfterFee.satoshis <= 0) {
       tx.outputs.splice(changeOutputIndex, 1);
       hasChangeOutput = false;
+      await tx.sign();
     }
 
-    // ── Broadcast (with retry for 0-conf chain propagation) ──
-    // No pre-broadcast blacklisting. Double-spend prevention is handled by:
-    //   1. Mutex (acquireTxMutex) — only one boot executes at a time
-    //   2. 0-conf chaining (_pendingChange) — next boot uses change directly
-    //   3. Boot throttle (3s in BootContext) — UI prevents rapid re-clicks
-    // Pre-broadcast blacklisting was removed because it caused permanent wallet
-    // lockout: failed broadcasts left inputs in localStorage _spent with no
-    // automatic recovery path. The user had to manually clear localStorage.
-    let broadcastResult: Awaited<ReturnType<typeof tx.broadcast>>;
-    try {
-      broadcastResult = await tx.broadcast();
-      let retries = 0;
-      while (
-        retries < 3 &&
-        broadcastResult.status !== "success" &&
-        "description" in broadcastResult &&
-        ((broadcastResult as { description?: string }).description
-          ?.toUpperCase()
-          .includes("ORPHAN") ||
-          (broadcastResult as { code?: string }).code?.toUpperCase().includes("ORPHAN"))
-      ) {
-        retries++;
-        console.log(`[clientSideBoot] Parent in orphan mempool — retry ${retries}/3 in 1.5s`);
-        onStatus?.("retrying");
-        await new Promise((r) => setTimeout(r, 1500));
-        broadcastResult = await tx.broadcast();
-      }
-    } catch (networkError) {
+    // ── Sign the boot-confirm body for THIS txid, then record BEFORE broadcast ─
+    // From here on the payment owns its coins: it is never rebuilt, only re-sent.
+    const txid = tx.id("hex") as string;
+    const rawTx = tx.toHex();
+    const confirm = buildBootConfirmBody(privateKey, postId, txid, rawTx, booterName);
+    const entry = recordBeforeBroadcast({
+      tx,
+      address: userAddress,
+      kind: "boot",
+      inputs: selection.selected,
+      changeIndex: hasChangeOutput ? changeOutputIndex : null,
+      postId,
+      confirm,
+    });
+    if (!entry) {
       return {
-        status: "broadcast_failed",
-        error: `Network error: ${networkError instanceof Error ? networkError.message : String(networkError)}`,
+        status: "error",
+        error: "Could not save the payment record on this device — nothing was sent.",
       };
     }
 
-    // Detect "txn-already-known" (code 257): our exact tx is already in the
-    // mempool from a prior submission. Deterministic signing means the txid
-    // matches, so this is OUR tx — treat as success. Exclude "conflict" (258)
-    // which means a DIFFERENT tx spent our inputs first.
-    //
-    // Match on the structured code field, NOT substring of the raw payload.
-    // A previous `desc.includes("257")` falsely matched "257" in timestamps,
-    // txid hex, byte offsets, fee amounts, port numbers — classifying failed
-    // broadcasts as success and poisoning _spent with unspent UTXOs.
-    const result = broadcastResult as {
-      status?: string | number;
-      code?: string | number;
-      description?: string;
-    };
-    const code = String(result.code ?? "").trim();
-    const desc = (result.description ?? "").toLowerCase();
-    const alreadyKnown =
-      broadcastResult.status !== "success" &&
-      code !== "258" &&
-      !desc.includes("conflict") &&
-      (code === "257" ||
-        /\balready[- ]known\b/.test(desc) ||
-        desc.includes("already in the mempool"));
+    // ── Broadcast + classify (short same-tx re-send while orphan-held) ──
+    const classified = await sendWithOrphanResend(tx, "clientSideBoot", () =>
+      onStatus?.("retrying")
+    );
+    const applied = applyOutcome(entry, classified);
 
-    if (broadcastResult.status === "success" || alreadyKnown) {
-      const txid = tx.id("hex") as string;
-      if (alreadyKnown) {
-        console.log(`[clientSideBoot] Already in mempool (idempotent success): ${txid}`);
-      }
-
-      // ── Track spent UTXOs (success-only blacklist) ───────────
-      const spentKeys = new Set(selection.selected.map((u) => utxoKey(u.tx_hash, u.tx_pos)));
-      for (const sk of spentKeys) {
-        _spent.add(sk);
-      }
-      // Remove consumed UTXOs from pending change
-      for (let i = _pendingChange.length - 1; i >= 0; i--) {
-        const pendingKey = utxoKey(_pendingChange[i].tx_hash, _pendingChange[i].tx_pos);
-        if (spentKeys.has(pendingKey)) {
-          _pendingChange.splice(i, 1);
+    switch (applied.kind) {
+      case "live":
+        if (classified.outcome === "already_known") {
+          console.log(`[clientSideBoot] Already in mempool (idempotent success): ${txid}`);
         }
-      }
-
-      // ── 0-conf chain: register change as immediately spendable ─
-      if (hasChangeOutput) {
-        const changeSats = tx.outputs[changeOutputIndex].satoshis;
-        if (changeSats && changeSats > 0) {
-          _pendingChange.push({
-            tx_hash: txid,
-            tx_pos: changeOutputIndex,
-            value: changeSats,
-            sourceTransaction: tx,
-          });
-
-          // Cap queues to avoid unbounded growth
-          while (_pendingChange.length > 50) _pendingChange.shift();
-          while (_spent.size > 500) {
-            const first = _spent.values().next().value;
-            if (first) _spent.delete(first);
-          }
-        }
-      }
-
-      saveSpentSet(_spent);
-      return { status: "success", txid, rawTx: tx.toHex() };
+        return { status: "success", txid, rawTx };
+      case "pending":
+        console.log(
+          `[clientSideBoot] Payment ${applied.txid} not yet accepted (${classified.outcome}) — held in send ledger, will re-send the same tx`
+        );
+        return { status: "pending", txid: applied.txid };
+      case "rejected":
+        return { status: "broadcast_failed", error: `Rejected by the network: ${applied.detail}` };
+      case "conflict_foreign":
+        return {
+          status: "broadcast_failed",
+          error:
+            "These coins were already spent by another payment (another tab or device?). Nothing was rebuilt or re-sent.",
+        };
     }
-
-    // Broadcast failed — do NOT blacklist inputs. Next boot retries same
-    // inputs: gets "already-known" (handled above) or builds fresh.
-    return {
-      status: "broadcast_failed",
-      error:
-        typeof broadcastResult === "object"
-          ? JSON.stringify(broadcastResult)
-          : String(broadcastResult),
-    };
   } catch (e) {
     return {
       status: "error",
@@ -667,11 +939,12 @@ const DUST_THRESHOLD = 16;
 
 /**
  * Consolidate all UTXOs into a single output.
- * Uses ARC (SDK default) at 100 sat/kb — consistent with all other tx paths.
- * Consolidation is not time-sensitive so a lower fee rate is safe.
+ * Uses ARC (SDK default) at 110 sat/kb — consistent with all other tx paths.
  *
  * Called automatically when clientSideBoot returns 'needs_consolidation'.
- * The user sees "Preparing..." while this runs.
+ * The user sees "Preparing..." while this runs. Follows the same send-ledger
+ * rules as a boost: recorded before broadcast, never rebuilt; a held
+ * consolidation returns `pending` (its output isn't chainable until live).
  *
  * @param onStatus - Optional callback; called with "preparing" when consolidation starts
  */
@@ -694,7 +967,20 @@ export async function consolidateUtxos(
 
     onStatus?.("preparing");
 
-    const utxos = await fetchUtxos(userAddress);
+    try {
+      await _resolveInner();
+    } catch (e) {
+      console.warn("[consolidateUtxos] pending-send resolve failed (continuing):", e);
+    }
+    // An unresolved consolidation already owns these coins — don't sign another.
+    const pendingConsolidation = getSendLedger()
+      .unresolved()
+      .find((e) => e.kind === "consolidation" && e.address === userAddress);
+    if (pendingConsolidation) {
+      return { status: "pending", txid: pendingConsolidation.txid };
+    }
+
+    const utxos = excludeOrdinalDust(await fetchUtxos(userAddress));
 
     if (utxos.length <= 1) {
       return { status: "success", txid: "" }; // nothing to consolidate
@@ -768,99 +1054,293 @@ export async function consolidateUtxos(
     await tx.fee(new SatoshisPerKilobyte(110));
     await tx.sign();
 
-    // NOTE: No optimistic blacklisting for consolidation. Unlike clientSideBoot
-    // (1-5 inputs, all critical), consolidation sweeps many UTXOs (potentially 100+).
-    // If some conflict due to prior pending txs, blacklisting ALL would lock the
-    // entire wallet. Only blacklist on success — on failure, user retries once
-    // conflicting txs confirm and WoC stops returning them.
-
-    // ARC (SDK default) at 110 sat/kb — consistent with all other broadcast paths.
-    // Previously used WoC due to a local DNS issue misattributed to ARC.
-    let broadcastResult: Awaited<ReturnType<typeof tx.broadcast>>;
-    try {
-      broadcastResult = await tx.broadcast();
-    } catch (networkError) {
+    // Record BEFORE broadcast — the consolidation now owns every swept coin.
+    // (A held consolidation keeps them reserved; the 24h hard release bounds the
+    // lockout the old "no optimistic blacklisting" note worried about.)
+    const entry = recordBeforeBroadcast({
+      tx,
+      address: userAddress,
+      kind: "consolidation",
+      inputs: spendable,
+      changeIndex: 0,
+    });
+    if (!entry) {
       return {
-        status: "broadcast_failed",
-        error: `Network error: ${networkError instanceof Error ? networkError.message : String(networkError)}`,
+        status: "error",
+        error: "Could not save the payment record on this device — nothing was sent.",
       };
     }
 
-    // Detect "txn-already-known" (code 257) — our exact tx already in mempool
-    // from a prior submission. Deterministic signing means matching txid = our tx.
-    // Exclude "conflict" (258) which means a DIFFERENT tx spent our inputs.
-    // Match on structured code field, not substring of raw payload.
-    const result = broadcastResult as {
-      status?: string | number;
-      code?: string | number;
-      description?: string;
-    };
-    const code = String(result.code ?? "").trim();
-    const desc = (result.description ?? "").toLowerCase();
-    const alreadyKnown =
-      broadcastResult.status !== "success" &&
-      code !== "258" &&
-      !desc.includes("conflict") &&
-      (code === "257" ||
-        /\balready[- ]known\b/.test(desc) ||
-        desc.includes("already in the mempool"));
+    const classified = await sendWithOrphanResend(tx, "consolidateUtxos");
+    const applied = applyOutcome(entry, classified);
+    const txid = entry.txid;
 
-    if (broadcastResult.status === "success" || alreadyKnown) {
-      const txid = tx.id("hex") as string;
-      if (alreadyKnown) {
+    switch (applied.kind) {
+      case "live":
         console.log(
-          `[consolidateUtxos] Already in mempool (idempotent success): ${spendable.length} UTXOs → 1, txid=${txid}`
+          `[consolidateUtxos] ${classified.outcome === "already_known" ? "Already in mempool" : "Success"}: ${spendable.length} UTXOs → 1, txid=${txid}`
         );
-      } else {
-        console.log(`[consolidateUtxos] Success: ${spendable.length} UTXOs → 1, txid=${txid}`);
-      }
-
-      // Blacklist on success (or already-known) — tx is in the mempool
-      for (const utxo of spendable) {
-        _spent.add(utxoKey(utxo.tx_hash, utxo.tx_pos));
-      }
-      // Remove any pending change that was consumed
-      for (let i = _pendingChange.length - 1; i >= 0; i--) {
-        const key = utxoKey(_pendingChange[i].tx_hash, _pendingChange[i].tx_pos);
-        if (_spent.has(key)) _pendingChange.splice(i, 1);
-      }
-      // Register consolidated output as pending change for 0-conf chaining
-      const changeSats = tx.outputs[0]?.satoshis;
-      if (changeSats && changeSats > 0) {
-        _pendingChange.push({
-          tx_hash: txid,
-          tx_pos: 0,
-          value: changeSats,
-          sourceTransaction: tx,
-        });
-      }
-
-      // Cap queues
-      while (_pendingChange.length > 50) _pendingChange.shift();
-      while (_spent.size > 500) {
-        const first = _spent.values().next().value;
-        if (first) _spent.delete(first);
-      }
-
-      saveSpentSet(_spent);
-      return { status: "success", txid };
+        return { status: "success", txid };
+      case "pending":
+        return { status: "pending", txid: applied.txid };
+      case "rejected":
+        console.error("[consolidateUtxos] Broadcast rejected:", classified);
+        return { status: "broadcast_failed", error: `Rejected by the network: ${applied.detail}` };
+      case "conflict_foreign":
+        console.error("[consolidateUtxos] Inputs spent elsewhere:", classified);
+        return {
+          status: "broadcast_failed",
+          error: "These coins were already spent by another payment. Nothing was rebuilt.",
+        };
     }
-
-    // Consolidation failed — do NOT blacklist inputs (would lock entire wallet).
-    // User should wait for conflicting txs to confirm, then retry.
-    console.error("[consolidateUtxos] Broadcast failed:", broadcastResult);
-
-    return {
-      status: "broadcast_failed",
-      error:
-        typeof broadcastResult === "object"
-          ? JSON.stringify(broadcastResult)
-          : String(broadcastResult),
-    };
   } catch (e) {
     console.error("[consolidateUtxos] Error:", e);
     return { status: "error", error: e instanceof Error ? e.message : String(e) };
   } finally {
     release();
   }
+}
+
+// ── Boot confirm (shared by useBoot and the resolver) ─────────
+
+export type ConfirmOutcome =
+  /** Server recorded it (200) or already had it (409 "already recorded"). */
+  | "recorded"
+  /** Server can't see it live yet (202) — resolver retries later. */
+  | "pending"
+  /** Server's re-broadcast saw a conflict (409 TX_CONFLICT) — NO rebuild; resolver retries. */
+  | "conflict"
+  /** Transient (429 / 5xx / network) or an unrecognised 4xx — resolver retries the same body later (with backoff). */
+  | "retry"
+  /**
+   * Finalised unrecorded: a deterministic server refusal (400 / 401 / 404 /
+   * 422 other than legacy TX_REJECTED — the same body can never succeed), or
+   * the 24h expiry. Inputs stay reserved (the coins were spent). Never rebuilt.
+   */
+  | "failed"
+  /** No stored confirm body for this txid. */
+  | "missing";
+
+/** First confirm backoff step and its cap (doubles per unrecorded HTTP answer). */
+export const CONFIRM_BACKOFF_BASE_MS = 60_000;
+export const CONFIRM_BACKOFF_MAX_MS = 30 * 60_000;
+
+interface ConfirmAttempt {
+  outcome: ConfirmOutcome;
+  /**
+   * The server gave a REAL answer (any HTTP response except 429 / 5xx). Only
+   * then may the 24h expiry act on this entry — an offline pass must never
+   * finalise a recordable boost (M1).
+   */
+  answered: boolean;
+}
+
+/**
+ * Deterministic boot-confirm refusals: the stored, signed body can NEVER be
+ * accepted (bad body / format / rawTx, invalid signature, post not found,
+ * unsigned post, invalid creator pubkey, BOOT_UNDERPAID). 422 is decided by the
+ * route's STRUCTURED code: only the legacy `TX_REJECTED` (an old server's
+ * verdict on its own plain-hex re-broadcast) stays retryable.
+ */
+function isTerminalConfirmRefusal(status: number, code: string | undefined): boolean {
+  if (status === 400 || status === 401 || status === 404) return true;
+  if (status === 422) return code !== "TX_REJECTED";
+  return false;
+}
+
+const _confirmInFlight = new Map<string, Promise<ConfirmAttempt>>();
+
+/**
+ * POST the STORED, pre-signed boot-confirm body for a live payment, exactly as
+ * signed (idempotent — the server's txid replay guard answers 409 on repeats).
+ * Single-flight per txid. Updates the ledger. Never rebuilds anything.
+ * Ignores the backoff (it is the caller's decision to post now: the boost just
+ * went live, or the resolver found it due).
+ */
+export function postBootConfirm(txid: string): Promise<ConfirmOutcome> {
+  return _confirmOnce(txid).then((a) => a.outcome);
+}
+
+function _confirmOnce(txid: string): Promise<ConfirmAttempt> {
+  const existing = _confirmInFlight.get(txid);
+  if (existing) return existing;
+  const p = _postBootConfirm(txid).finally(() => _confirmInFlight.delete(txid));
+  _confirmInFlight.set(txid, p);
+  return p;
+}
+
+async function _postBootConfirm(txid: string): Promise<ConfirmAttempt> {
+  const ledger = getSendLedger();
+  const entry = ledger.get(txid);
+  if (!entry?.confirm) return { outcome: "missing", answered: false };
+  if (entry.state === "confirmed") {
+    return { outcome: entry.unrecorded ? "failed" : "recorded", answered: true };
+  }
+
+  let res: Response;
+  try {
+    res = await fetch("/api/boot-confirm", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(entry.confirm),
+    });
+  } catch (e) {
+    // Offline: no server load, so no backoff — and not an answer (no expiry).
+    console.warn("[postBootConfirm] network error — will retry same body later:", e);
+    return { outcome: "retry", answered: false };
+  }
+
+  const data = (await res.json().catch(() => ({}))) as { code?: string; error?: string };
+  const note =
+    `confirm ${res.status}${data.code ? ` ${data.code}` : ""}: ${data.error ?? ""}`.slice(0, 200);
+  /** Not recorded yet: keep the entry live, back off before the next POST. */
+  const backOff = (outcome: ConfirmOutcome, answered: boolean): ConfirmAttempt => {
+    const failures = (ledger.get(txid)?.confirmFailures ?? 0) + 1;
+    const delay = Math.min(CONFIRM_BACKOFF_BASE_MS * 2 ** (failures - 1), CONFIRM_BACKOFF_MAX_MS);
+    ledger.update(txid, { note, confirmFailures: failures, nextConfirmAt: Date.now() + delay });
+    return { outcome, answered };
+  };
+
+  if (res.status === 200) {
+    ledger.setState(txid, "confirmed");
+    return { outcome: "recorded", answered: true };
+  }
+  if (res.status === 409) {
+    if (data.code === "TX_CONFLICT") {
+      console.error("[postBootConfirm] TX_CONFLICT — NOT rebuilding; will re-check later", data);
+      return backOff("conflict", true);
+    }
+    ledger.setState(txid, "confirmed");
+    return { outcome: "recorded", answered: true };
+  }
+  if (res.status === 202) return backOff("pending", true);
+  if (res.status === 429 || res.status >= 500) return backOff("retry", false);
+  if (isTerminalConfirmRefusal(res.status, data.code)) {
+    // The same signed body can never be accepted, so re-posting only burns the
+    // rate limit (and an ARC call each). Finalise unrecorded; the inputs STAY
+    // reserved (confirmed) — the coins were spent. Never rebuilt.
+    console.error(
+      "[postBootConfirm] confirm refused permanently — not retrying:",
+      res.status,
+      data
+    );
+    ledger.setState(txid, "confirmed", { unrecorded: true, note });
+    return { outcome: "failed", answered: true };
+  }
+  // Any other 4xx (incl. a legacy 422 TX_REJECTED): this entry is LIVE — the
+  // client saw the network accept it — so the money has moved. Keep the entry
+  // live and keep re-posting the SAME body (with backoff); the 24h ledger
+  // expiry (after a final answered attempt) finalises it.
+  console.warn("[postBootConfirm] confirm refused — will retry same body later:", res.status, data);
+  return backOff("retry", true);
+}
+
+// ── Pending-send resolver ─────────────────────────────────────
+
+/**
+ * Caller must hold the tx mutex. For every unresolved ledger entry: re-send
+ * pending/held ones byte-identically (EF hex — see below), apply the classified
+ * outcome, and record live boosts once. THEN apply the 24h expiry — only to
+ * entries attempted in this pass (M1: expiring first would release a payment
+ * the network now says is live, or write off a live boost as unrecorded
+ * without a single confirm attempt).
+ *
+ * Why EF: a held tx's parent is, by definition, not yet known to ARC. Plain hex
+ * forces ARC to look the parent up; Extended Format (BRC-30) carries each
+ * input's source satoshis + locking script so ARC can validate it directly.
+ * `Transaction.fromHexEF(ef)` round-trips to the same txid and re-serializes to
+ * the same EF when the SDK's ARC broadcaster calls `toHexEF()`.
+ */
+async function _resolveInner(nudgePostId?: number): Promise<{ unresolved: number }> {
+  const ledger = getSendLedger();
+  ledger.prune();
+
+  /**
+   * txids the NETWORK actually answered about in THIS pass (or unsendable).
+   * Only these may expire: an offline pass (fetch throwing, ARC unreachable,
+   * 429/5xx) must not release a held entry or write off a live one (M1).
+   */
+  const attempted = new Set<string>();
+  /** txids whose stored confirm body was POSTed in THIS pass. */
+  const confirmTried = new Set<string>();
+
+  /** Confirm POST, honouring the per-entry backoff unless the user nudged this post. */
+  const confirmIfDue = async (e: SendEntry) => {
+    confirmTried.add(e.txid);
+    const due = !e.nextConfirmAt || Date.now() >= e.nextConfirmAt;
+    if (!due && e.postId !== nudgePostId) return;
+    const a = await _confirmOnce(e.txid);
+    if (a.answered) attempted.add(e.txid);
+  };
+
+  const { Transaction } = await getBsvSdk();
+  for (const entry of ledger.unresolved()) {
+    // Re-read: an earlier iteration (conflict follow) may have changed it.
+    const e = ledger.get(entry.txid);
+    if (!e || !isUnresolved(e)) continue;
+
+    if (e.state === "pending" || e.state === "held") {
+      let tx: BsvTx;
+      try {
+        tx = e.ef ? Transaction.fromHexEF(e.ef) : Transaction.fromHex(e.rawTx);
+      } catch (err) {
+        // Can never be sent — counts as attempted so the 24h bound still frees it.
+        attempted.add(e.txid);
+        console.error("[resolvePendingSends] stored tx unparseable — leaving for expiry:", err);
+        continue;
+      }
+      const classified = await sendOnce(tx);
+      if (networkAnswered(classified)) attempted.add(e.txid);
+      applyOutcome(e, classified);
+    }
+
+    const now = ledger.get(e.txid);
+    if (now?.state === "live" && now.kind === "boot" && now.confirm) {
+      await confirmIfDue(now);
+    } else if (now?.state === "live") {
+      // Live without a confirm body: nothing to record; nothing more to try.
+      attempted.add(now.txid);
+    }
+  }
+  // Conflict-follow may have revived an entry to live after its turn passed —
+  // every live boost gets at least one confirm POST before it can expire.
+  for (const e of ledger.unresolved()) {
+    if (e.state === "live" && e.kind === "boot" && e.confirm && !confirmTried.has(e.txid)) {
+      await confirmIfDue(e);
+    }
+  }
+  // 24h hard bound — AFTER the final re-send / confirm, attempted entries only.
+  ledger.expire(attempted);
+  return { unresolved: ledger.unresolved().length };
+}
+
+let _resolving: Promise<{ unresolved: number }> | null = null;
+
+/**
+ * Re-send every unresolved signed payment (same bytes) and record live boosts.
+ * Idempotent and single-flight: concurrent callers share one run, and it holds
+ * the tx mutex so it never races a boost being built. Needs NO private key —
+ * everything it sends was signed (and its confirm body pre-signed) at boost time.
+ * Run on app load, before each boost (inside clientSideBoot), and every ~60s
+ * while anything is unresolved (see BootContext).
+ */
+export function resolvePendingSends(opts?: {
+  /** User tapped this post: post its confirm now even if backoff says wait. */
+  nudgePostId?: number;
+}): Promise<{ unresolved: number }> {
+  if (_resolving) return _resolving;
+  _resolving = (async () => {
+    const release = await acquireTxMutex();
+    try {
+      return await _resolveInner(opts?.nudgePostId);
+    } catch (e) {
+      console.warn("[resolvePendingSends] failed:", e);
+      return { unresolved: hasUnresolvedSends() ? 1 : 0 };
+    } finally {
+      release();
+    }
+  })().finally(() => {
+    _resolving = null;
+  });
+  return _resolving;
 }

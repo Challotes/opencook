@@ -354,6 +354,8 @@ describe("boot-confirm route — rejection paths", () => {
     expect(res.status).toBe(422);
     const body = await res.json();
     expect(body.code).toBe("BOOT_UNDERPAID");
+    // Deterministic refusal → decided BEFORE the ARC re-broadcast (no ARC call).
+    expect(vi.mocked(broadcastTx)).not.toHaveBeenCalled();
   });
 
   it("returns 404 when post does not exist", async () => {
@@ -380,6 +382,7 @@ describe("boot-confirm route — rejection paths", () => {
 
     const res = await POST(req);
     expect(res.status).toBe(404);
+    expect(vi.mocked(broadcastTx)).not.toHaveBeenCalled();
   });
 
   it("returns 429 when rate-limited (11th request from same IP in 1 minute)", async () => {
@@ -465,5 +468,234 @@ describe("boot-confirm route — happy path", () => {
       console.warn("[boot-confirm happy path] unexpected status", res.status, body);
       // Still passes: the important thing is the seam was invoked.
     }
+  });
+});
+
+describe("boot-confirm route — send-ledger outcomes (record only live txs)", () => {
+  let ipN = 0;
+  const ip = () => `172.16.9.${++ipN}`;
+
+  beforeEach(() => {
+    truncateTables();
+    vi.clearAllMocks();
+    vi.mocked(getServerAddress).mockReturnValue(TEST_PLATFORM_ADDR);
+  });
+
+  async function validBody() {
+    const creatorKey = PrivateKey.fromRandom();
+    const creatorAddr = creatorKey.toPublicKey().toAddress().toString();
+    const postId = insertSignedPost(creatorKey.toPublicKey().toString());
+    const { txHex, txid, booterKey } = await buildValidBootTx(TEST_PLATFORM_ADDR, creatorAddr);
+    return {
+      txid,
+      body: {
+        postId,
+        txid,
+        rawTx: txHex,
+        booterPubkey: booterKey.toPublicKey().toString(),
+        signature: signBootMessage(booterKey, postId, txid),
+        booterName: "anon_ledger",
+      },
+    };
+  }
+
+  const countRows = (txid: string) =>
+    (db.prepare("SELECT COUNT(*) AS n FROM payouts WHERE txid = ?").get(txid) as { n: number }).n;
+  const countBootboard = () =>
+    (db.prepare("SELECT COUNT(*) AS n FROM bootboard").get() as { n: number }).n;
+
+  it("orphan-held re-broadcast → 202 pending, writes NOTHING", async () => {
+    vi.mocked(broadcastTx).mockResolvedValue({
+      status: "error",
+      code: "SEEN_IN_ORPHAN_MEMPOOL",
+      description: "SEEN_IN_ORPHAN_MEMPOOL",
+    } as never);
+    const { txid, body } = await validBody();
+    const res = await POST(makeRequest(body, ip()));
+    expect(res.status).toBe(202);
+    expect((await res.json()).status).toBe("pending");
+    expect(countRows(txid)).toBe(0);
+    expect(countBootboard()).toBe(0);
+  });
+
+  it("thrown broadcast (network) → 202 pending, writes nothing", async () => {
+    vi.mocked(broadcastTx).mockRejectedValue(new Error("ECONNRESET"));
+    const { txid, body } = await validBody();
+    const res = await POST(makeRequest(body, ip()));
+    expect(res.status).toBe(202);
+    expect(countRows(txid)).toBe(0);
+  });
+
+  it("'missing inputs' is no longer TX_CONFLICT → 202 pending", async () => {
+    vi.mocked(broadcastTx).mockResolvedValue({
+      status: "error",
+      code: "462",
+      description: "Missing inputs",
+    } as never);
+    const { txid, body } = await validBody();
+    const res = await POST(makeRequest(body, ip()));
+    expect(res.status).toBe(202);
+    expect((await res.json()).code).not.toBe("TX_CONFLICT");
+    expect(countRows(txid)).toBe(0);
+  });
+
+  it("real conflict → 409 TX_CONFLICT, writes nothing", async () => {
+    vi.mocked(broadcastTx).mockResolvedValue({
+      status: "error",
+      code: "DOUBLE_SPEND_ATTEMPTED",
+      description: "DOUBLE_SPEND_ATTEMPTED",
+      more: { competingTxs: ["e".repeat(64)] },
+    } as never);
+    const { txid, body } = await validBody();
+    const res = await POST(makeRequest(body, ip()));
+    expect(res.status).toBe(409);
+    expect((await res.json()).code).toBe("TX_CONFLICT");
+    expect(countRows(txid)).toBe(0);
+  });
+
+  it("ARC 460 (not extended format) on the plain-hex re-broadcast → 202 pending, writes nothing", async () => {
+    vi.mocked(broadcastTx).mockResolvedValue({
+      status: "error",
+      code: "460",
+      description: "Transaction is not in extended format",
+    } as never);
+    const { txid, body } = await validBody();
+    const res = await POST(makeRequest(body, ip()));
+    expect(res.status).toBe(202);
+    const j = await res.json();
+    expect(j.status).toBe("pending");
+    expect(j.code).not.toBe("TX_REJECTED");
+    expect(countRows(txid)).toBe(0);
+    expect(countBootboard()).toBe(0);
+  });
+
+  it.each([
+    "401",
+    "403",
+    "404",
+  ])("ARC %s on the re-broadcast → 202 pending, writes nothing", async (code) => {
+    vi.mocked(broadcastTx).mockResolvedValue({
+      status: "error",
+      code,
+      description: "nope",
+    } as never);
+    const { txid, body } = await validBody();
+    const res = await POST(makeRequest(body, ip()));
+    expect(res.status).toBe(202);
+    expect(countRows(txid)).toBe(0);
+  });
+
+  it("even a definitive ARC rejection (465) is never terminal server-side → 202, writes nothing", async () => {
+    vi.mocked(broadcastTx).mockResolvedValue({
+      status: "error",
+      code: "465",
+      description: "Fee too low",
+    } as never);
+    const { txid, body } = await validBody();
+    const res = await POST(makeRequest(body, ip()));
+    expect(res.status).toBe(202);
+    expect(countRows(txid)).toBe(0);
+    expect(countBootboard()).toBe(0);
+  });
+
+  it("live → 200 recorded; the same body re-sent later → clean 409 'already recorded'", async () => {
+    vi.mocked(broadcastTx).mockResolvedValue(ARC_SUCCESS as never);
+    const { txid, body } = await validBody();
+    const res = await POST(makeRequest(body, ip()));
+    expect(res.status).toBe(200);
+    expect(countRows(txid)).toBeGreaterThan(0);
+    expect(countBootboard()).toBe(1);
+
+    vi.mocked(broadcastTx).mockResolvedValue(ARC_ALREADY_KNOWN as never);
+    const again = await POST(makeRequest(body, ip()));
+    expect(again.status).toBe(409);
+    const j = await again.json();
+    expect(j.error).toMatch(/already recorded/i);
+    expect(j.code).not.toBe("TX_CONFLICT");
+    expect(countBootboard()).toBe(1);
+  });
+
+  it("held first, then live on a later re-post → recorded exactly once", async () => {
+    const { txid, body } = await validBody();
+    vi.mocked(broadcastTx).mockResolvedValueOnce({
+      status: "error",
+      code: "SEEN_IN_ORPHAN_MEMPOOL",
+      description: "SEEN_IN_ORPHAN_MEMPOOL",
+    } as never);
+    expect((await POST(makeRequest(body, ip()))).status).toBe(202);
+    vi.mocked(broadcastTx).mockResolvedValueOnce(ARC_SUCCESS as never);
+    expect((await POST(makeRequest(body, ip()))).status).toBe(200);
+    expect(countBootboard()).toBe(1);
+    expect(countRows(txid)).toBe(2);
+  });
+
+  it("two concurrent confirms for the same txid → one record, the other a clean 409 (not 500)", async () => {
+    vi.mocked(broadcastTx).mockImplementation(
+      () => new Promise((r) => setTimeout(() => r(ARC_SUCCESS as never), 20))
+    );
+    const { txid, body } = await validBody();
+    const [a, b] = await Promise.all([
+      POST(makeRequest(body, ip())),
+      POST(makeRequest(body, ip())),
+    ]);
+    const statuses = [a.status, b.status].sort();
+    expect(statuses).toEqual([200, 409]);
+    expect(countBootboard()).toBe(1);
+    // Payout rows match a single recording (platform + creator).
+    expect(countRows(txid)).toBe(2);
+  });
+
+  it("L3: two outputs to the same address → ONE payout row with summed sats (not a false 409)", async () => {
+    vi.mocked(broadcastTx).mockResolvedValue(ARC_SUCCESS as never);
+    const creatorKey = PrivateKey.fromRandom();
+    const creatorAddr = creatorKey.toPublicKey().toAddress().toString();
+    const postId = insertSignedPost(creatorKey.toPublicKey().toString());
+    const booterKey = PrivateKey.fromRandom();
+    const booterAddr = booterKey.toPublicKey().toAddress().toString();
+    const p2pkh = new P2PKH();
+    const sourceTx = new Transaction();
+    sourceTx.addOutput({ lockingScript: p2pkh.lock(booterAddr), satoshis: 50_000 });
+    const minPlatform =
+      Math.floor(FAIRNESS_CONFIG.bootPriceFloor * FAIRNESS_CONFIG.platformCut) - 2;
+    const tx = new Transaction();
+    tx.addInput({
+      sourceTXID: sourceTx.id("hex"),
+      sourceOutputIndex: 0,
+      unlockingScriptTemplate: p2pkh.unlock(booterKey),
+      sequence: 0xffffffff,
+      sourceTransaction: sourceTx,
+    });
+    tx.addOutput({ lockingScript: p2pkh.lock(TEST_PLATFORM_ADDR), satoshis: minPlatform });
+    tx.addOutput({ lockingScript: p2pkh.lock(TEST_PLATFORM_ADDR), satoshis: 100 });
+    tx.addOutput({ lockingScript: p2pkh.lock(creatorAddr), satoshis: 300 });
+    tx.addOutput({ lockingScript: p2pkh.lock(creatorAddr), satoshis: 200 });
+    tx.addOutput({ lockingScript: p2pkh.lock(booterAddr), satoshis: 40_000 });
+    tx.addOutput({ lockingScript: p2pkh.lock(booterAddr), satoshis: 1_000 });
+    await tx.sign();
+    const txid = tx.id("hex");
+    const res = await POST(
+      makeRequest(
+        {
+          postId,
+          txid,
+          rawTx: tx.toHex(),
+          booterPubkey: booterKey.toPublicKey().toString(),
+          signature: signBootMessage(booterKey, postId, txid),
+          booterName: "anon_l3",
+        },
+        ip()
+      )
+    );
+    expect(res.status).toBe(200);
+    const rows = db
+      .prepare(
+        "SELECT recipient_address AS a, amount_sats AS s, payout_type AS t FROM payouts WHERE txid = ? ORDER BY t"
+      )
+      .all(txid) as Array<{ a: string; s: number; t: string }>;
+    expect(rows).toEqual([
+      { a: creatorAddr, s: 500, t: "boost_bonus" },
+      { a: TEST_PLATFORM_ADDR, s: minPlatform + 100, t: "platform" },
+    ]);
+    expect(countBootboard()).toBe(1);
   });
 });

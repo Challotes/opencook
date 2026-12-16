@@ -3,13 +3,24 @@
 import { useCallback } from "react";
 import { bootPost } from "@/app/actions";
 import { useBootContext } from "@/contexts/BootContext";
-import { bootConfirmMessage } from "@/lib/boot-message";
-import { clientSideBoot, consolidateUtxos } from "@/services/bsv/client-boot";
+import {
+  clientSideBoot,
+  consolidateUtxos,
+  hasUnresolvedSendForPost,
+  postBootConfirm,
+  resolvePendingSends,
+} from "@/services/bsv/client-boot";
 
 export type { BootStatus } from "@/contexts/BootContext";
 
+/** Quiet notice for a signed boost the send ledger is still confirming. */
+const BOOST_CONFIRMING = "Boost sent — confirming…";
+const WALLET_CONFIRMING = "Preparing your wallet — try again in a minute.";
+
 export interface BootResult {
   success: boolean;
+  /** Signed and sent, not yet accepted/recorded — NOT a failure; don't retry. */
+  pending?: boolean;
   isFree?: boolean;
   needsFund?: { address: string; balance?: number; fee?: number };
 }
@@ -34,11 +45,29 @@ export function useBoot(opts: UseBootOptions = {}) {
     setStatus,
     releaseBoot,
     failBoot,
+    noticeBoot,
     consolidationWarningDismissed,
     dismissConsolidationWarning,
   } = useBootContext();
 
   const isBooting = bootingPostId !== null;
+
+  /**
+   * "Tap to retry" is only offered when the send ledger has NO unresolved
+   * payment for this post. Otherwise the boost is already signed/sent and a
+   * retry could only rebuild it (double-pay) — show the quiet notice instead.
+   */
+  const failOrConfirming = useCallback(
+    (postId: number): BootResult => {
+      if (hasUnresolvedSendForPost(postId)) {
+        noticeBoot(BOOST_CONFIRMING);
+        return { success: false, pending: true };
+      }
+      failBoot("Boot failed, tap to retry.");
+      return { success: false };
+    },
+    [failBoot, noticeBoot]
+  );
 
   const boot = useCallback(
     async (
@@ -49,6 +78,17 @@ export function useBoot(opts: UseBootOptions = {}) {
       // The previous check-then-claim pattern was a TOCTOU race; the lock now
       // lives in a synchronous ref inside BootContext. See SECURITY_AUDIT.md OBS-N2.
       if (!claimBoot(postId)) return { success: false };
+
+      // A signed boost for this post is still pending / held / awaiting record
+      // in the send ledger. Don't build another payment for it (that is exactly
+      // the "tap to retry" double-pay of 2026-12-15) — nudge the resolver instead.
+      if (hasUnresolvedSendForPost(postId)) {
+        // An explicit tap may post this boost's confirm now, ignoring its backoff once.
+        void resolvePendingSends({ nudgePostId: postId });
+        noticeBoot(BOOST_CONFIRMING);
+        return { success: false, pending: true };
+      }
+
       setStatus("pending");
 
       // 2s timer: upgrade "pending" → "sending" if still pending
@@ -118,7 +158,8 @@ export function useBoot(opts: UseBootOptions = {}) {
             sharesData.shares,
             sharesData.bootPrice,
             (status) => setStatus(status),
-            sharesData.postCid
+            sharesData.postCid,
+            identity.name
           );
 
           // Wallet too fragmented — consolidate first, then retry
@@ -129,6 +170,12 @@ export function useBoot(opts: UseBootOptions = {}) {
             const consolidateResult = await consolidateUtxos(identity.wif, identity.address, () =>
               setStatus("preparing")
             );
+            if (consolidateResult.status === "pending") {
+              // Signed + owned by the send ledger; its output isn't spendable until
+              // the network accepts it. Not an error — the user boosts again shortly.
+              noticeBoot(WALLET_CONFIRMING);
+              return { success: false, pending: true };
+            }
             if (consolidateResult.status !== "success") {
               console.error("[useBoot] consolidation failed:", consolidateResult.error);
               failBoot("Boot failed, tap to retry.");
@@ -143,7 +190,8 @@ export function useBoot(opts: UseBootOptions = {}) {
               sharesData.shares,
               sharesData.bootPrice,
               (status) => setStatus(status),
-              sharesData.postCid
+              sharesData.postCid,
+              identity.name
             );
           }
 
@@ -162,99 +210,48 @@ export function useBoot(opts: UseBootOptions = {}) {
             };
           }
 
+          if (bootResult.status === "pending") {
+            // The payment is SIGNED and owned by the send ledger, but the network
+            // hasn't accepted it yet (e.g. ARC held it as an orphan). The resolver
+            // re-sends the SAME tx and records it once live. Never "tap to retry":
+            // a retry that rebuilds would double-pay (2026-12-15 incident).
+            noticeBoot(BOOST_CONFIRMING);
+            return { success: false, pending: true };
+          }
+
           if (bootResult.status === "error" || bootResult.status === "broadcast_failed") {
             console.error("[useBoot] clientSideBoot failed:", bootResult.status, bootResult.error);
-            failBoot("Boot failed, tap to retry.");
-            return { success: false };
+            return failOrConfirming(postId);
           }
 
           if (bootResult.status === "success" && bootResult.txid) {
-            // Authenticate the boot: sign `boot:<postId>:<txid>` with the booter's
-            // key so the server can derive the credited address from the verified
-            // pubkey (not a client-supplied address). Prevents boot-attribution
-            // forgery / mempool-race credit theft. See SECURITY_AUDIT.md Step 7.
-            const { PrivateKey } = await import("@bsv/sdk");
-            const bootKey = PrivateKey.fromWif(identity.wif);
-            const message = bootConfirmMessage(postId, bootResult.txid);
-            const signature = bootKey
-              .sign(Array.from(new TextEncoder().encode(message)))
-              .toDER("hex") as string;
-            const booterPubkey = bootKey.toPublicKey().toString();
-
-            // The tx is ALREADY broadcast (we have a txid). On a confirm failure we
-            // must NEVER rebuild a NEW tx — that mints a new txid and DOUBLE-PAYS
-            // (the server replay guard is txid-only). Finding 6. So we re-POST the
-            // SAME confirm body (idempotent: a duplicate hits the server's 409 txid
-            // replay guard) and never re-enter the broadcast path on failure.
-            const confirmBody = JSON.stringify({
-              postId,
-              txid: bootResult.txid,
-              rawTx: bootResult.rawTx,
-              booterPubkey,
-              signature,
-              booterName: identity.name,
-            });
-            const postConfirm = () =>
-              fetch("/api/boot-confirm", {
-                method: "POST",
-                headers: { "Content-Type": "application/json" },
-                body: confirmBody,
-              });
-
-            let confirmRes: Response;
-            try {
-              confirmRes = await postConfirm();
-              // Re-POST the SAME confirm (NOT a rebuild) up to 2× on a transient 503.
-              for (let attempt = 0; attempt < 2 && confirmRes.status === 503; attempt++) {
-                await new Promise((r) => setTimeout(r, 1500));
-                confirmRes = await postConfirm();
-              }
-            } catch (e) {
-              // The fetch itself THREW (offline, connection dropped, abort) AFTER a
-              // successful broadcast — the money is on-chain. Do NOT fall through to
-              // the outer catch, which would failBoot → "tap to retry" → rebuild a
-              // NEW tx → double-pay. This is the MOST LIKELY transient failure, so
-              // it must be handled here. Release quietly (the tx is recordable later
-              // by re-submitting the SAME txid → server 409 idempotent path). F6.
-              console.error("[useBoot] confirm fetch threw after broadcast — NOT retrying:", e);
-              releaseBoot();
-              return { success: false };
-            }
-
-            // Treat 409 "already recorded" as idempotent success (prior confirm worked)
-            if (confirmRes.ok || confirmRes.status === 409) {
-              // Distinguish "already recorded" (good) from "conflict" (bad) via payload
-              const confirmData = await confirmRes.json().catch(() => ({ error: "parse_failed" }));
-              if (confirmRes.status === 409 && confirmData.code === "TX_CONFLICT") {
-                // Inputs already spent — the tx won't confirm, so it never landed;
-                // rebuilding with fresh UTXOs is SAFE (the only retry-rebuild case).
-                console.error("[useBoot] boot-confirm TX_CONFLICT:", confirmData);
-                failBoot("Payment couldn't be confirmed, tap to retry.");
-                return { success: false };
-              }
+            // The tx is LIVE. Post the boot-confirm body that client-boot signed and
+            // stored in the send ledger BEFORE broadcasting (booter auth:
+            // `boot:<postId>:<txid>`, SECURITY_AUDIT Step 7). On any non-recorded
+            // outcome we NEVER rebuild a new tx — that would mint a new txid and
+            // double-pay. The resolver re-posts the SAME body until recorded (the
+            // server's txid replay guard makes repeats a clean 409).
+            const outcome = await postBootConfirm(bootResult.txid);
+            if (outcome === "recorded") {
               onBooted?.();
               releaseBoot();
               return { success: true };
             }
-
-            // Terminal confirm failure AFTER a successful broadcast. The money is
-            // on-chain; do NOT offer "tap to retry" (which rebuilds + double-pays).
-            // Release quietly — a later identical re-submit of the SAME txid would
-            // hit the server's 409 idempotent path. After the server-side
-            // record-from-chain fix (Finding 6) this path is effectively
-            // unreachable for a legitimate client (drift no longer rejects).
-            const errData = await confirmRes.json().catch(() => ({ error: "unknown" }));
+            if (outcome === "pending" || outcome === "retry" || outcome === "conflict") {
+              noticeBoot(BOOST_CONFIRMING);
+              return { success: false, pending: true };
+            }
+            // Terminal confirm failure AFTER a live broadcast: the money moved; do
+            // NOT offer "tap to retry". Release quietly.
             console.error(
               "[useBoot] boot-confirm failed after broadcast — NOT retrying (tx already on-chain):",
-              confirmRes.status,
-              errData
+              outcome
             );
             releaseBoot();
             return { success: false };
           }
 
-          failBoot("Boot failed, tap to retry.");
-          return { success: false };
+          return failOrConfirming(postId);
         }
 
         // Free boot success (no requiresPayment flag)
@@ -266,8 +263,7 @@ export function useBoot(opts: UseBootOptions = {}) {
       } catch {
         clearTimeout(extendedTimer);
         clearTimeout(preparingTimer);
-        failBoot("Boot failed, tap to retry.");
-        return { success: false };
+        return failOrConfirming(postId);
       }
     },
     [
@@ -275,6 +271,8 @@ export function useBoot(opts: UseBootOptions = {}) {
       setStatus,
       releaseBoot,
       failBoot,
+      noticeBoot,
+      failOrConfirming,
       dismissConsolidationWarning,
       onBooted,
       onFreeBootUsed,
