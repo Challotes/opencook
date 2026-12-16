@@ -1,4 +1,5 @@
 import { type NextRequest, NextResponse } from "next/server";
+import { txFundedByPubkey } from "@/lib/boot-funding";
 import { bootConfirmMessage } from "@/lib/boot-message";
 import {
   type ClassifiedBroadcast,
@@ -62,11 +63,10 @@ export async function POST(req: NextRequest) {
   // the boot record to the key that signed it, so a client cannot forge
   // `boosted_by` (boot-attribution forgery / framing). Matches the createPost
   // signature pattern. Fails closed (401) before any DB write or re-broadcast.
-  // See SECURITY_AUDIT.md C3 / Step 7. NOTE: this does NOT defend the narrow
-  // mempool-race where an attacker re-submits a victim's already-broadcast tx
-  // under the attacker's OWN key to self-credit (the victim's later confirm then
-  // 409s) — that requires winning a sub-second race against the victim's
-  // synchronous confirm and only yields self-credit, not framing. Tracked.
+  // See SECURITY_AUDIT.md C3 / Step 7. The signature alone does not prove the
+  // signer FUNDED the tx — that is the funding binding after the rawTx parse
+  // (C3b), which also closes the old C3 residual (re-submitting a victim's
+  // already-broadcast tx under the attacker's own key to self-credit).
   if (typeof booterPubkey !== "string" || booterPubkey.trim().length === 0) {
     return NextResponse.json({ error: "Missing booterPubkey" }, { status: 400 });
   }
@@ -74,6 +74,10 @@ export async function POST(req: NextRequest) {
     return NextResponse.json({ error: "Missing signature" }, { status: 400 });
   }
   let booterAddress: string;
+  // Compressed SEC encoding of the VERIFIED booter pubkey (lowercase hex) — the
+  // same encoding the credited address is derived from. Used below to prove the
+  // booter's key funded (signed an input of) the tx.
+  let booterPubHex: string;
   try {
     const { PublicKey, Signature } = await import("@bsv/sdk");
     const message = bootConfirmMessage(postId, txid);
@@ -84,6 +88,7 @@ export async function POST(req: NextRequest) {
       return NextResponse.json({ error: "Invalid signature" }, { status: 401 });
     }
     booterAddress = pk.toAddress().toString();
+    booterPubHex = (pk.toDER("hex") as string).toLowerCase();
   } catch {
     return NextResponse.json({ error: "Invalid signature" }, { status: 401 });
   }
@@ -150,6 +155,56 @@ export async function POST(req: NextRequest) {
   } catch (err) {
     console.error("[OpenCook] boot-confirm: rawTx parse failed", err);
     return NextResponse.json({ error: "Could not parse rawTx" }, { status: 400 });
+  }
+
+  // FUNDING BINDING (SECURITY_AUDIT C3b, 2026-12-16). The signature above only
+  // proves the caller owns a key, not that the key paid for THIS tx — before
+  // this check anyone could confirm the server's own post-anchor / free-boost
+  // txs, an operator top-up, or another user's not-yet-recorded paid boost
+  // under their own key and get the Bootboard, payout rows and boot_count
+  // weight for free. Require at least ONE input whose unlocking script is a
+  // P2PKH-style `<sig> <pubkey>` pushing the VERIFIED booter pubkey (compressed,
+  // the encoding the credited address is derived from). The network acceptance
+  // check below means every unlock validated against its prevout, and
+  // SIGHASH_ALL means nobody can add an input to someone else's tx. "At least
+  // one", not "all": enough for the invariant; the client signs every input
+  // with the identity key that also signs the confirm. Deterministic → decided
+  // before any DB write and before the ARC re-broadcast (the rate limit and the payouts replay SELECT run first). Never throws on an
+  // odd script (treated as non-matching). See lib/boot-funding.ts.
+  const fundedByBooter = txFundedByPubkey(parsed, booterPubHex);
+  if (!fundedByBooter) {
+    console.warn(
+      `[OpenCook] boot-confirm: tx not funded by the booter — txid ${txid.slice(0, 16)}…`
+    );
+    return NextResponse.json(
+      {
+        error: "Transaction was not funded by the booter",
+        code: "BOOT_NOT_FUNDED_BY_BOOTER",
+      },
+      { status: 422 }
+    );
+  }
+
+  // Defense in depth: a txid the SERVER wallet signed (send ledger) or that
+  // anchors a post is never a paid boost. Redundant with the funding binding
+  // (the server key is not a booter key) unless the server key itself confirms
+  // — kept because it is one indexed lookup + one scan and covers pre-ledger
+  // anchors via posts.tx_id. 422 (terminal for the client, which finalises the
+  // entry unrecorded), NOT 409: the client reads a non-TX_CONFLICT 409 as
+  // "already recorded" and would show the boost as counted.
+  const serverTx = db
+    .prepare(
+      "SELECT 1 FROM server_sends WHERE txid = ? UNION ALL SELECT 1 FROM posts WHERE tx_id = ? LIMIT 1"
+    )
+    .get(txid.trim(), txid.trim());
+  if (serverTx) {
+    console.warn(
+      `[OpenCook] boot-confirm: refused a server/anchor tx as a boost — txid ${txid.slice(0, 16)}…`
+    );
+    return NextResponse.json(
+      { error: "Transaction is not a boost payment", code: "BOOT_TX_IS_SERVER_TX" },
+      { status: 422 }
+    );
   }
 
   // booterName defaults to the server-derived booterAddress if not provided

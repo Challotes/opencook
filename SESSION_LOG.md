@@ -2,6 +2,48 @@
 
 > Short summaries of each working session. AI agents: add an entry before ending any significant session.
 
+## 2026-12-16 — boot-confirm funding binding (branch `fix/boot-confirm-booter-funded`)
+
+- **Category:** security fix (money path / fairness integrity). Severity MEDIUM. Owner-approved. New SECURITY_AUDIT entry C3b; it also closes C3-residual.
+- **Bug:** `/api/boot-confirm` recorded a paid boost for any network-accepted tx paying the server ≥ 48 sats, and the replay check covered `payouts` only. So anyone could confirm the server's own post-anchor or free-boost txs, a top-up, or another user's unrecorded boost under their own key. That gave them the Bootboard, fake payout rows and pool weight, and could silently steal credit for an in-flight free boost.
+- **Files:**
+  - `src/lib/boot-funding.ts` (new): a pure, never-throwing `txFundedByPubkey` / `inputPushesPubkey`.
+  - `src/app/api/boot-confirm/route.ts`: after the parse and before the post lookup, at least one input must be unlocked by the verified booter's compressed pubkey (422 `BOOT_NOT_FUNDED_BY_BOOTER`). A txid in `server_sends` or `posts.tx_id` → 422 `BOOT_TX_IS_SERVER_TX`. Nothing else in the route changed.
+- **Client:** no code change. `client-boot` already treats every 422 except legacy `TX_REJECTED` as terminal: it finalises the entry unrecorded and never rebuilds it.
+- **Tests:**
+  - `boot-funding.test.ts` (new, 10).
+  - `boot-confirm.integration.test.ts` +13: server anchor replay, free-boost-shaped tx (a stranger and the real free booster), the victim's boost confirmed by another key (then credited to the victim), happy path with 1 and 2 inputs, mixed inputs, uppercase pubkey hex, uncompressed pubkey, 4 malformed unlocks → 422 (not 500), and `server_sends` / `posts.tx_id` → 422 with nothing written and no ARC call. The new tests fail against the old route.
+  - Two existing fixtures confirmed with a key that never funded the tx; they now use the funding key.
+  - `client-boot.ledger.test.ts` +3: the two new 422 codes are terminal, and every confirm body the client builds passes the server check (fresh coin, 0-conf chained change, after consolidation).
+  - Totals: unit 436→449, integration 95→108. Lint and tsc are clean.
+- **Deferred:**
+  - `posts.tx_id` has no index, so the extra check scans posts. That is cheap at the current size, and confirms are rate-limited to 10/min/IP. Add `CREATE INDEX IF NOT EXISTS` later if posts grow large.
+  - A second, record-level check (the `boot_split` OP_RETURN `booter` equals the derived address) was not added. It trusts a self-declared field, and the input binding is stronger.
+- **Not pushed.**
+
+## 2026-12-16 — Retap guard removed; "no longer free → paid" confirmed (branch `chore/remove-retap-guard`)
+
+- **Category:** refactor (money path, removal only), docs.
+- **Owner decisions:**
+  - Confirmed that a boost no longer free when `executeBoot` runs routes to PAID. DECISIONS no longer marks this PENDING.
+  - Approved deleting the in-memory retap guard.
+- **Removed:** `src/lib/boost-retap-guard.ts` and its test. Also removed its uses in `actions.ts` `bootPost` (the ledger's `unresolvedFreeBoot` is now the only in-flight check) and in `server-resolver.ts` (the clear loop, and the now-unused `isFinal` import).
+- **Why it's safe:** every indeterminate free boost (`sendPayment` → `pending`) has a `server_sends` row, so the guard never blocked anything the ledger didn't. Its only distinct effect was bad: for up to one resolver tick, a REJECTED boost still answered "confirming".
+- **Tests:** dropped the guard's unit tests (4) and its process-global case. The `actions.integration.test.ts` retap block was folded into the ledger in-flight block, which gained two tests: "a different post isn't blocked" and "grants exhausted → paid, never blocked". Unit 441→436, integration 97→95. Lint and tsc are clean.
+- **Docs:** CLAUDE.md (key file removed, resolver and process-global lines), DECISIONS (guard removed, deviation confirmed), LAUNCH_CHECKLIST, ROADMAP.
+
+## 2026-12-16 — Docs catch-up after the send-ledger work (docs only)
+
+- **Category:** documentation. No code changed.
+- **ROADMAP.md:** it had not been updated since August. Added the section "Boost reliability: the send ledger", covering the browser ledger, Phase 0, Batch C, and the health and build fixes (all live), plus open owner decisions and deferred items. Also added "Next up": fork batch D (PBKDF2), then batch E (framework/security), then the template repo, then small fixes.
+- **DECISIONS.md:** three new settled entries:
+  - process-wide state on `globalThis` (two Turbopack runtimes);
+  - the health balance equals true holdings;
+  - `next build` uses an in-memory DB, plus the rule to check every deploy succeeded.
+- **CLAUDE.md:** the `db.ts` entry now covers the build-phase in-memory DB. The health entry now covers `db_in_memory` and how the balance is calculated.
+- **LAUNCH_CHECKLIST.md:** two runbook lines: confirm every deploy succeeded, and what to do if `db_in_memory` fires.
+- **Process going forward:** update ROADMAP whenever a batch finishes, not only DECISIONS and SESSION_LOG.
+
 ## 2026-12-16 — Build fix: in-memory DB during `next build` (branch `fix/build-db-race`)
 
 - **Bug fix (deploy).** The Railway build of b937541 failed: `next build`'s parallel page-data workers raced on schema init against one file ("database is locked") despite busy_timeout. `src/lib/db.ts` now opens `:memory:` when `NEXT_PHASE === "phase-production-build"` (set by Next only in the build process and its workers, never by `next start`). The build needs no real data (Railway's build has no volume; the ISR home page refetches within 10s).

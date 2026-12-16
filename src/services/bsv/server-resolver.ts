@@ -26,14 +26,13 @@
  */
 
 import { Transaction } from "@bsv/sdk";
-import { clearBoostConfirming } from "@/lib/boost-retap-guard";
 import { db as defaultDb } from "@/lib/db";
 import { processGlobal } from "@/lib/process-global";
 import { recordFreeBoot } from "@/services/fairness/boot-orchestrator";
 import { sweepOrphans } from "./anchor-sweep";
 import { recordPostLog } from "./onchain";
 import { networkAnswered, sendOnce } from "./send-flow";
-import { isFinal, type SendEntry } from "./send-ledger";
+import type { SendEntry } from "./send-ledger";
 import { type ServerLedger, serverLedgerFor } from "./server-ledger";
 import { isServerSpendDisabled, withWalletMutex } from "./wallet";
 
@@ -162,14 +161,6 @@ export async function resolveServerSends(db: DB = defaultDb): Promise<ResolveRep
       console.warn(
         `OpenCook resolver: post-log ${txid} expired (${e.state}); the sweep re-anchors`
       );
-    }
-  }
-
-  // The in-memory retap guard is a same-process backup of the ledger's
-  // in-flight check: drop it once the ledger has settled that boost.
-  for (const e of ledger.all()) {
-    if (e.kind === "free_boot" && isFinal(e) && e.actor && e.postId !== undefined) {
-      clearBoostConfirming(e.actor, e.postId);
     }
   }
 
