@@ -2,6 +2,16 @@
 
 > Short summaries of each working session. AI agents: add an entry before ending any significant session.
 
+## 2026-12-16 — Fork batch D, R1: PBKDF2 read-both (branch `feat/pbkdf2-read-both`)
+
+- **Category:** security (staged KDF upgrade, read side only) + tests. Built in a separate worktree with no real keys. **Not pushed.**
+- **What:** `src/services/bsv/crypto.ts` now reads both `enc:` (100k) and `enc2:` (version byte 2 + iteration count, bounded to [1,000, 2,000,000]). `encryptWif` still writes `enc:` at 100k. `src/services/bsv/backup-template.ts`: the recovery file's inline decrypt reads both formats with the same bounds (interpolated from `crypto.ts`). Markup and Quick Look patterns are unchanged. Hand-applied from b0ase/openbook@00f8af5 + @5278c33 in one commit with `Based-on:` + `Co-authored-by:` trailers.
+- **Tests:** new `crypto.test.ts` (pins the V1 writer; V2 read suite via an independent encoder), new `backup-selfdecrypt.test.ts` (runs the decrypt code the file ships against current output, V2 at 600k, legacy V1, wrong passphrase and junk; mutation-checked), plus enc2 cases in `encrypt-in-place.test.ts` (unlock leaves the store byte-identical; writes stay `enc:`) and `restore-from-file.test.ts`.
+- **Ruled out:** upgrade-on-unlock and `upgradeNeeded` (lost update across tabs, and other tabs get signed out); the fork's `enc2:` writer (R2); the fork's `next.config.ts` `img-src https:` change; any `identity.ts` or CSP change.
+- **Not fixed (pre-existing, reported only):** `BACKUP_DATA` (including the user's name and hint) is embedded raw in a `<script>`, so a hint containing `</script>` would break the user's own file. The impact is self-only. A `\u003c` escape is a future one-liner.
+- **Docs:** DECISIONS "PBKDF2 600k: read-both R1, then write R2" (new), CLAUDE.md crypto and backup-template entries, SECURITY_AUDIT M1, ROADMAP.
+- **Next:** owner review, then the phone test (sign-in, passphrase change, new and old recovery files open in the browser, restore, Quick Look), then merge and deploy. R2 comes 2–4 weeks after R1 is live.
+
 ## 2026-12-16 — boot-confirm funding binding (branch `fix/boot-confirm-booter-funded`)
 
 - **Category:** security fix (money path / fairness integrity). Severity MEDIUM. Owner-approved. New SECURITY_AUDIT entry C3b; it also closes C3-residual.
