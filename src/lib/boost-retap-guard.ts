@@ -23,10 +23,15 @@
  * full, the oldest entry is evicted (Map keeps insertion order).
  */
 
+import { processGlobal } from "./process-global";
+
 export const RETAP_GUARD_TTL_MS = 60 * 60 * 1000; // 60 minutes
 export const RETAP_GUARD_MAX_ENTRIES = 10_000;
 
-const pending = new Map<string, number>(); // `${booster}:${postId}` → recorded-at (ms)
+// `${booster}:${postId}` → recorded-at (ms). Process-wide (lib/process-global.ts):
+// bootPost (action layer) marks it, and the resolver clears it from BOTH the
+// action and the route layer, which load separate module copies in production.
+const pending = processGlobal("retapGuard", () => new Map<string, number>());
 
 function keyFor(booster: string, postId: number): string {
   return `${booster}:${postId}`;

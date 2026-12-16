@@ -34,6 +34,7 @@ import {
   getWalletBalances,
   type SendPaymentRequest,
   sendPayment,
+  walletHoldings,
 } from "./wallet";
 
 function randomHex32(): string {
@@ -398,5 +399,59 @@ describe("cross-process guard", () => {
       .all()
       .filter((e) => e.inputs.some((i) => outpointKey(i.txid, i.vout) === `${fund}:0`));
     expect(spending).toHaveLength(1);
+  });
+});
+
+describe("health holdings — no double count (2026-12-16 live: 198.2M shown for a ~99.1M wallet)", () => {
+  it("REPRO: WoC still lists the confirmed coin our unconfirmed tx spent, next to its change → counted once", async () => {
+    const fund = addFunding(10_000, 100);
+    broadcastTx.mockResolvedValue(SUCCESS);
+    const sent = (await sendPayment(req({ kind: "post_log", outputs: [] }))) as { txid: string };
+    const change = ledger.get(sent.txid)?.change;
+    expect(change).toBeDefined();
+    // WhatsOnChain: the spent parent is still listed (height 100) + the new change (height 0).
+    woc.push({
+      tx_hash: sent.txid,
+      tx_pos: change?.vout ?? 0,
+      value: change?.satoshis ?? 0,
+      height: 0,
+    });
+    expect(woc.map((u) => u.tx_hash)).toContain(fund);
+    const raw = woc.reduce((n, u) => n + u.value, 0); // the old figure
+    const b = await getWalletBalances();
+    expect(raw).toBe(10_000 + (change?.satoshis ?? 0));
+    expect(b.totalSats).toBe(change?.satoshis); // ≈ 10,000 − fee, not ≈ 20,000
+    expect(b.spendableSats).toBe(change?.satoshis); // unchanged rule: own live change
+  });
+
+  it("a HELD payment counts its change, not its (reserved) input — and not both", async () => {
+    addFunding(10_000, 100);
+    broadcastTx.mockResolvedValue(ORPHAN);
+    const sent = (await sendPayment(req({ kind: "post_log", outputs: [] }))) as { txid: string };
+    const change = ledger.get(sent.txid)?.change?.satoshis ?? 0;
+    const b = await getWalletBalances();
+    expect(b.totalSats).toBe(change);
+    expect(b.spendableSats).toBe(0); // held change is never spendable
+  });
+
+  it("foreign unconfirmed coins still count toward holdings (not spendable)", async () => {
+    addFunding(10_000, 100);
+    addFunding(3_000, 0);
+    expect(await getWalletBalances()).toEqual({ totalSats: 13_000, spendableSats: 10_000 });
+  });
+
+  it("walletHoldings: dedupes WoC, skips reserved outpoints, adds unlisted own change once", () => {
+    const woc = [
+      { tx_hash: "a".repeat(64), tx_pos: 0, value: 100 },
+      { tx_hash: "a".repeat(64), tx_pos: 0, value: 100 },
+      { tx_hash: "b".repeat(64), tx_pos: 0, value: 50 },
+      { tx_hash: "c".repeat(64), tx_pos: 1, value: 7 },
+    ];
+    const reserved = new Set([`${"b".repeat(64)}:0`]);
+    const own = [
+      { txid: "c".repeat(64), vout: 1, satoshis: 7 }, // already listed
+      { txid: "d".repeat(64), vout: 2, satoshis: 30 }, // not listed yet
+    ];
+    expect(walletHoldings(woc, reserved, own)).toBe(137);
   });
 });
