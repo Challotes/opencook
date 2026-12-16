@@ -98,7 +98,7 @@ export function PostForm({
   useEffect(() => {
     const save = () => {
       const text = normalizePostContent(textareaRef.current?.value ?? "");
-      if (text) saveSkewDraft(text, addressRef.current);
+      if (text) saveSkewDraft(text, addressRef.current, false);
     };
     window.addEventListener(BEFORE_RELOAD_EVENT, save);
     return () => window.removeEventListener(BEFORE_RELOAD_EVENT, save);

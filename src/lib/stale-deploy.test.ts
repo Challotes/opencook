@@ -124,9 +124,20 @@ describe("skew draft", () => {
   beforeEach(() => vi.unstubAllGlobals());
   it("round-trips once and clears", () => {
     stubBrowser();
-    saveSkewDraft("my idea\nline 2");
-    expect(takeSkewDraft()).toBe("my idea\nline 2");
-    expect(takeSkewDraft()).toBeNull();
+    saveSkewDraft("my idea\nline 2", "1Addr");
+    expect(takeSkewDraft("1Addr")).toBe("my idea\nline 2");
+    expect(takeSkewDraft("1Addr")).toBeNull();
+  });
+  it("drops a draft saved without an address (locked) — can't prove whose it is", () => {
+    stubBrowser();
+    saveSkewDraft("locked text", "");
+    expect(takeSkewDraft("1Addr")).toBeNull();
+  });
+  it("overwrite=false keeps an already-saved draft (the unposted post wins)", () => {
+    stubBrowser();
+    saveSkewDraft("unposted post", "1Addr");
+    saveSkewDraft("typed after", "1Addr", false);
+    expect(takeSkewDraft("1Addr")).toBe("unposted post");
   });
   it("is safe without sessionStorage", () => {
     expect(() => saveSkewDraft("x")).not.toThrow();

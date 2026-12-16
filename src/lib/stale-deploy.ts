@@ -125,8 +125,11 @@ export const UPDATING_NOTICE = "OpenCook was updated — refreshing…";
 const DRAFT_KEY = "oc_skew_draft";
 const DRAFT_MAX_AGE_MS = 15 * 60_000;
 
-export function saveSkewDraft(text: string, address = ""): void {
+export function saveSkewDraft(text: string, address = "", overwrite = true): void {
   try {
+    // A draft saved by a stale createPost (the unposted post) must not be replaced
+    // by whatever the box holds at reload time.
+    if (!overwrite && sessionStorage.getItem(DRAFT_KEY) !== null) return;
     sessionStorage.setItem(DRAFT_KEY, JSON.stringify({ text, address, ts: Date.now() }));
   } catch {
     // ignore — caller also restores in place if the reload is blocked
@@ -145,7 +148,9 @@ export function takeSkewDraft(address = ""): string | null {
     const v = JSON.parse(raw) as { text?: unknown; address?: unknown; ts?: unknown };
     if (typeof v.text !== "string" || !v.text) return null;
     if (typeof v.ts !== "number" || Date.now() - v.ts > DRAFT_MAX_AGE_MS) return null;
-    if (v.address && v.address !== address) return null;
+    // No address on either side (saved while locked / not yet known) → drop it:
+    // it can't be proven to belong to this account.
+    if (!v.address || v.address !== address) return null;
     return v.text;
   } catch {
     return null;
