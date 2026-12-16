@@ -169,7 +169,7 @@ export async function POST(req: NextRequest) {
   // SIGHASH_ALL means nobody can add an input to someone else's tx. "At least
   // one", not "all": enough for the invariant; the client signs every input
   // with the identity key that also signs the confirm. Deterministic → decided
-  // before any DB read/write and before the ARC re-broadcast. Never throws on an
+  // before any DB write and before the ARC re-broadcast (the rate limit and the payouts replay SELECT run first). Never throws on an
   // odd script (treated as non-matching). See lib/boot-funding.ts.
   const fundedByBooter = txFundedByPubkey(parsed, booterPubHex);
   if (!fundedByBooter) {
