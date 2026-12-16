@@ -189,11 +189,7 @@ export function classifyBroadcast(result: unknown): ClassifiedBroadcast {
   // 6. REJECTED — allow-list ONLY (see REJECT_CODES). Exact matches on
   //    structured fields; the description only counts when it IS the status word.
   const descU = description.trim().toUpperCase();
-  if (
-    REJECT_STATUSES.has(codeU) ||
-    REJECT_STATUSES.has(txStatus) ||
-    REJECT_STATUSES.has(descU)
-  ) {
+  if (REJECT_STATUSES.has(codeU) || REJECT_STATUSES.has(txStatus) || REJECT_STATUSES.has(descU)) {
     return { outcome: "rejected", ...base };
   }
   const httpish = structuredStatusNumber(code, moreStatus);
