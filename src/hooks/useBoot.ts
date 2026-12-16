@@ -3,6 +3,8 @@
 import { useCallback } from "react";
 import { bootPost } from "@/app/actions";
 import { useBootContext } from "@/contexts/BootContext";
+import { useIdentityContext } from "@/contexts/IdentityContext";
+import { freeBootMessage } from "@/lib/boot-message";
 import {
   clientSideBoot,
   consolidateUtxos,
@@ -50,7 +52,34 @@ export function useBoot(opts: UseBootOptions = {}) {
     dismissConsolidationWarning,
   } = useBootContext();
 
+  const { sign } = useIdentityContext();
+
   const isBooting = bootingPostId !== null;
+
+  /**
+   * Call bootPost with the booster's signature (H5: the server verifies it and
+   * derives the identity from it). If the server says our clock is off, re-sign
+   * ONCE with the server's time — nothing is spent on an AUTH_STALE refusal.
+   */
+  const signedBootPost = useCallback(
+    async (postId: number, address: string, name: string) => {
+      const call = async (ts: number) => {
+        const signed = await sign(freeBootMessage(postId, address, ts));
+        if (!signed) return null;
+        return bootPost(postId, address, name, {
+          pubkey: signed.pubkey,
+          ts,
+          signature: signed.signature,
+        });
+      };
+      const first = await call(Date.now());
+      if (first?.error === "AUTH_STALE" && typeof first.serverTime === "number") {
+        return call(first.serverTime);
+      }
+      return first;
+    },
+    [sign]
+  );
 
   /**
    * "Tap to retry" is only offered when the send ledger has NO unresolved
@@ -102,20 +131,39 @@ export function useBoot(opts: UseBootOptions = {}) {
       }, 8000);
 
       try {
-        // Try server-side boot first (handles free boots)
-        const result = await bootPost(postId, identity.address, identity.name);
+        // Try server-side boot first (handles free boots). Signed by the booter.
+        const result = await signedBootPost(postId, identity.address, identity.name);
 
-        if (result.indeterminate) {
-          // The server broadcast timed out — the free boot MAY have landed on-chain.
-          // Do NOT show a retry: a retry rebuilds a NEW tx and double-pays this post.
-          // Release quietly; the grant was already consumed server-side, and the
-          // feed poll surfaces the boot if it landed. See Phase 2 Build A.
+        if (!result) {
+          // Could not sign (identity locked mid-flow). Nothing was sent.
           clearTimeout(extendedTimer);
           clearTimeout(preparingTimer);
-          onFreeBootUsed?.();
-          onBooted?.();
-          releaseBoot();
+          failBoot("Boot failed, tap to retry.");
           return { success: false };
+        }
+
+        if (result.reload) {
+          // This tab predates the server it is talking to. Nothing was spent.
+          clearTimeout(extendedTimer);
+          clearTimeout(preparingTimer);
+          failBoot("Please reload the page.");
+          return { success: false };
+        }
+
+        if (result.indeterminate) {
+          // The server broadcast was sent but not confirmed (timeout, ARC orphan,
+          // unknown answer, conflict) — the free boost MAY be on-chain. Do NOT
+          // show a retry: a retry rebuilds a NEW tx and double-pays this post.
+          // Show the same quiet notice as a pending paid boost; the grant was
+          // already consumed server-side, and the feed poll surfaces the boost if
+          // it is recorded. Phase 2 Build A + Phase 0 hotfix.
+          clearTimeout(extendedTimer);
+          clearTimeout(preparingTimer);
+          // A guarded retap started no new boost — don't count another grant.
+          if (!result.alreadyConfirming) onFreeBootUsed?.();
+          onBooted?.();
+          noticeBoot(BOOST_CONFIRMING);
+          return { success: false, pending: true };
         }
 
         if (result.error) {
@@ -268,6 +316,7 @@ export function useBoot(opts: UseBootOptions = {}) {
     },
     [
       claimBoot,
+      signedBootPost,
       setStatus,
       releaseBoot,
       failBoot,

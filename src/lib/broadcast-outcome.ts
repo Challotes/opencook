@@ -58,7 +58,20 @@ export interface ClassifiedBroadcast {
   code: string;
   /** Human-readable description, for logs only. Never parse digits out of it. */
   description: string;
+  /**
+   * rejected only: true when the rejection is about the tx BYTES themselves
+   * (461 / 463 / 464 / MALFORMED / INVALID) and so holds forever. false for a
+   * time/policy-dependent rejection (465 fee, 467–469 ancestors/BUMPs, 471–474
+   * policy, a bare REJECTED) — the same bytes may have been, or may become,
+   * acceptable. A payment that EVER had a non-answer must not release its
+   * inputs on such a rejection (see isReleasableRejection).
+   */
+  byteIntrinsic?: boolean;
 }
+
+/** Rejection codes that are properties of the tx bytes (hold regardless of time/policy). */
+const INTRINSIC_REJECT_CODES = new Set([461, 463, 464]);
+const INTRINSIC_REJECT_STATUSES = new Set(["MALFORMED", "INVALID"]);
 
 /** ARC txStatus (or bare description) values that are definitive rejections. */
 const REJECT_STATUSES = new Set(["MALFORMED", "INVALID", "REJECTED"]);
@@ -189,17 +202,44 @@ export function classifyBroadcast(result: unknown): ClassifiedBroadcast {
   // 6. REJECTED — allow-list ONLY (see REJECT_CODES). Exact matches on
   //    structured fields; the description only counts when it IS the status word.
   const descU = description.trim().toUpperCase();
-  if (REJECT_STATUSES.has(codeU) || REJECT_STATUSES.has(txStatus) || REJECT_STATUSES.has(descU)) {
-    return { outcome: "rejected", ...base };
-  }
   const httpish = structuredStatusNumber(code, moreStatus);
-  if (httpish !== null && REJECT_CODES.has(httpish)) {
-    return { outcome: "rejected", ...base };
+  const statusReject =
+    REJECT_STATUSES.has(codeU) || REJECT_STATUSES.has(txStatus) || REJECT_STATUSES.has(descU);
+  const codeReject = httpish !== null && REJECT_CODES.has(httpish);
+  if (statusReject || codeReject) {
+    // Intrinsic only when every structured signal says "the bytes": an intrinsic
+    // status/code and NO time/policy-dependent code alongside it. Unknown → not
+    // intrinsic (the safe direction: keep the coins reserved).
+    const intrinsicStatus =
+      INTRINSIC_REJECT_STATUSES.has(codeU) ||
+      INTRINSIC_REJECT_STATUSES.has(txStatus) ||
+      INTRINSIC_REJECT_STATUSES.has(descU);
+    const intrinsicCode = httpish !== null && INTRINSIC_REJECT_CODES.has(httpish);
+    const dependentCode = codeReject && !intrinsicCode;
+    return {
+      outcome: "rejected",
+      ...base,
+      byteIntrinsic: (intrinsicStatus || intrinsicCode) && !dependentCode,
+    };
   }
 
   // 7. Everything else (5xx, timeouts, 460, 462, other 4xx, MINED_IN_STALE_BLOCK,
   //    unknown) → indeterminate: re-send the same bytes, never release early.
   return { outcome: "indeterminate", ...base };
+}
+
+/**
+ * May a payment's inputs be released on this rejection? Always for a
+ * byte-intrinsic rejection. For a time/policy-dependent one (465, 467–469,
+ * 471–474, bare REJECTED) only if the payment NEVER had a non-answer before
+ * (held / indeterminate / timeout / an unanswered earlier send): after a
+ * non-answer the same bytes may already be live somewhere, so releasing the
+ * coins could let a later payment spend them twice. Keep it held instead; the
+ * 24h bound frees it. (Phase 0 hotfix, H2.)
+ */
+export function isReleasableRejection(c: ClassifiedBroadcast, hadNonAnswer: boolean): boolean {
+  if (c.outcome !== "rejected") return false;
+  return c.byteIntrinsic === true || !hadNonAnswer;
 }
 
 /** live or already_known — the network has our exact tx. */

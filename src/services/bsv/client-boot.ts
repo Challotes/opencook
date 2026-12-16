@@ -28,7 +28,11 @@
 
 import { bootAuditPayload } from "@/lib/boot-audit";
 import { bootConfirmMessage } from "@/lib/boot-message";
-import { type ClassifiedBroadcast, classifyBroadcast } from "@/lib/broadcast-outcome";
+import {
+  type ClassifiedBroadcast,
+  classifyBroadcast,
+  isReleasableRejection,
+} from "@/lib/broadcast-outcome";
 import { broadcastTx } from "./broadcast";
 import {
   type BootConfirmBody,
@@ -402,6 +406,13 @@ async function sendOnce(tx: BsvTx): Promise<ClassifiedBroadcast> {
   }
 }
 
+/** Flag a ledger entry as having had a non-answer (see SendEntry.hadNonAnswer). */
+function markNonAnswer(txid: string): void {
+  const ledger = getSendLedger();
+  const e = ledger.get(txid);
+  if (e && !e.hadNonAnswer) ledger.update(txid, { hadNonAnswer: true });
+}
+
 /**
  * Broadcast a signed tx; while ARC holds it as an orphan, re-send the SAME tx a
  * few times in place (cheap, idempotent). Whatever the outcome after that, the
@@ -414,6 +425,9 @@ async function sendWithOrphanResend(
 ): Promise<ClassifiedBroadcast> {
   let c = await sendOnce(tx);
   for (let i = 0; i < _timing.orphanRetries && c.outcome === "held"; i++) {
+    // This send got a non-answer: remember it before re-sending, so a later
+    // time/policy-dependent rejection cannot release the inputs (H2).
+    markNonAnswer(tx.id("hex") as string);
     console.log(
       `[${label}] Parent in orphan mempool — re-sending same tx ${i + 1}/${_timing.orphanRetries}`
     );
@@ -484,15 +498,31 @@ function applyOutcome(entry: SendEntry, c: ClassifiedBroadcast): AppliedOutcome 
     case "indeterminate":
       ledger.setState(entry.txid, "held", {
         lastSentAt: now,
+        hadNonAnswer: true,
         note: `${c.outcome}: ${c.code} ${c.description}`.trim().slice(0, 200),
       });
       return { kind: "pending", txid: entry.txid };
-    case "rejected":
+    case "rejected": {
+      // H2: a time/policy-dependent rejection after an earlier non-answer is NOT
+      // proof the payment is dead (the same bytes may already be live). Keep it
+      // held — inputs reserved, post blocked — until it resolves or the 24h bound.
+      const hadNonAnswer = (ledger.get(entry.txid) ?? entry).hadNonAnswer === true;
+      if (!isReleasableRejection(c, hadNonAnswer)) {
+        ledger.setState(entry.txid, "held", {
+          lastSentAt: now,
+          hadNonAnswer: true,
+          note: `rejected after a non-answer (kept held): ${c.code} ${c.description}`
+            .trim()
+            .slice(0, 200),
+        });
+        return { kind: "pending", txid: entry.txid };
+      }
       ledger.setState(entry.txid, "rejected", {
         lastSentAt: now,
         note: `rejected: ${c.code} ${c.description}`.trim().slice(0, 200),
       });
       return { kind: "rejected", detail: `${c.code} ${c.description}`.trim() };
+    }
     case "conflict": {
       const ours = ledger.findAny(c.competingTxs).filter((e) => e.txid !== entry.txid);
       if (ours.length > 0) {
@@ -534,6 +564,7 @@ function applyOutcome(entry: SendEntry, c: ClassifiedBroadcast): AppliedOutcome 
         // siblings that never go live are both released by the 24h bound.
         ledger.setState(entry.txid, "held", {
           lastSentAt: now,
+          hadNonAnswer: true,
           note: `conflict: shares inputs with own unresolved tx ${siblings[0].txid}`,
         });
         return { kind: "pending", txid: entry.txid };
@@ -1288,6 +1319,11 @@ async function _resolveInner(nudgePostId?: number): Promise<{ unresolved: number
         attempted.add(e.txid);
         console.error("[resolvePendingSends] stored tx unparseable — leaving for expiry:", err);
         continue;
+      }
+      // A `pending` entry found here was sent before but its answer was never
+      // recorded (tab died mid-send) — that counts as a non-answer (H2).
+      if (e.state === "pending" && !e.hadNonAnswer) {
+        ledger.update(e.txid, { hadNonAnswer: true });
       }
       const classified = await sendOnce(tx);
       if (networkAnswered(classified)) attempted.add(e.txid);

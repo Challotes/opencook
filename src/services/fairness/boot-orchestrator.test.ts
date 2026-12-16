@@ -129,6 +129,29 @@ describe("executeBoot — free-boot idempotency (Step 8)", () => {
     expect(freeBootsUsed(db, booter)).toBe(1);
   });
 
+  for (const outcome of ["held", "indeterminate", "conflict"] as const) {
+    it(`broadcast_unresolved (${outcome}) → indeterminate, grant kept consumed, nothing recorded (Phase 0)`, async () => {
+      vi.mocked(buildSplitTransaction).mockResolvedValue({
+        status: "broadcast_unresolved",
+        outcome,
+        txid: "c".repeat(64),
+        code: "",
+        competingTxs: [],
+      });
+
+      const result = await executeBoot(db, 1, booter, "anon_booter");
+
+      expect(result.success).toBe(false);
+      expect(result.indeterminate).toBe(true);
+      expect(result.isFree).toBe(true);
+      expect(buildSplitTransaction).toHaveBeenCalledTimes(1);
+      // No refund; no bootboard row or payouts until Batch C can record it.
+      expect(grant(db, booter)).toEqual({ free_boots_used: 1, total_boots: 0 });
+      const bootRows = db.prepare("SELECT COUNT(*) as c FROM bootboard").get() as { c: number };
+      expect(bootRows.c).toBe(0);
+    });
+  }
+
   it("routes to paid (isFree:false) without broadcasting when the grant is exhausted", async () => {
     // Force the race: isFree reads true, but the DB shows the grant already maxed
     // (a concurrent boot consumed the last slot) → the atomic consume must bail.

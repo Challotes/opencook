@@ -19,7 +19,8 @@ interface PostData {
 /**
  * Log a post on-chain via OP_RETURN.
  * Returns txid on success, null on failure.
- * Retries once after 1 second on failure (handles UTXO contention).
+ * Retries once after 1 second only on a pre-broadcast failure (UTXO contention /
+ * build error); anything after a broadcast attempt is left to the anchor sweep.
  * Failures are non-fatal — the post still exists in SQLite.
  */
 export async function logPostOnChain(postData: PostData): Promise<string | null> {
@@ -50,16 +51,19 @@ export async function logPostOnChain(postData: PostData): Promise<string | null>
     const result = await attempt();
     if (result.status === "success") return result.txid;
 
-    // A broadcast TIMEOUT is indeterminate (the OP_RETURN may have landed) — do
-    // NOT retry it INLINE here. The post stays tx_id=NULL and the durable anchor
-    // sweep (anchor-sweep.ts) re-attempts it later. Posts may safely re-broadcast
-    // on timeout (unlike boots) — a post-log has no payee, so a rare duplicate is
-    // one wasted ~66-sat OP_RETURN, not a double-pay. See DECISIONS.md
-    // "Durable post-retry: timeout => re-sweep". spend_disabled likewise stays
-    // NULL and is re-swept once spending is re-enabled.
-    if (result.status === "broadcast_timeout" || result.status === "spend_disabled") return null;
+    // Only a failure BEFORE anything was broadcast (UTXO race / build error) is
+    // retried inline. Every post-broadcast outcome that is not live — timeout,
+    // held (orphan) / indeterminate / conflict (`broadcast_unresolved`) and a
+    // definitive rejection — returns null: the post stays tx_id=NULL and the
+    // durable anchor sweep (anchor-sweep.ts) re-attempts it later (90s min-age,
+    // backoff). Posts may safely re-broadcast later (unlike boots) — a post-log has
+    // no payee, so a rare duplicate is one wasted ~66-sat OP_RETURN, not a
+    // double-pay. See DECISIONS.md "Durable post-retry: timeout => re-sweep" (Batch C
+    // replaces this with one-tx-per-post). spend_disabled likewise stays NULL and is
+    // re-swept once spending is re-enabled.
+    if (result.status !== "insufficient_funds" && result.status !== "build_failed") return null;
 
-    // First attempt failed — wait 1s and retry once with fresh UTXO state.
+    // Pre-broadcast failure — wait 1s and retry once with fresh UTXO state.
     // The mutex ensures the retry waits for any in-flight transaction to finish.
     await new Promise((resolve) => setTimeout(resolve, 1000));
     const retry = await attempt();

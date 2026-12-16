@@ -12,7 +12,8 @@ import type { SplitResult } from "./split";
 
 /**
  * Build and broadcast the split transaction for a boot.
- * Retries once after 1 second on failure (handles stale UTXO contention).
+ * Retries once after 1 second ONLY when the failure happened before broadcast
+ * (UTXO race / build error) — never after a broadcast attempt of any outcome.
  *
  * @param booterAddress  Address that performed the boot — recorded in the
  *   on-chain audit record (this is a server-funded boot, so the tx inputs are
@@ -92,22 +93,22 @@ export async function buildSplitTransaction(
   });
 
   const result = await buildAndBroadcast(outputs);
-  if (result.status === "success") return result;
 
-  // A broadcast TIMEOUT is INDETERMINATE (the tx may have landed at ARC) — NEVER
-  // retry, because the retry rebuilds a NEW tx and the server would DOUBLE-PAY.
-  // Return it as terminal; executeBoot treats it as no-refund/no-rebuild (the
-  // grant was already consumed). The other failures (insufficient_funds, source-tx
-  // fetch failure, ARC rejection) did NOT broadcast, so the 1s retry below is safe.
-  // See DECISIONS.md "Free-boot path consumes the grant BEFORE paying" + Phase 2.
-  if (result.status === "broadcast_timeout" || result.status === "spend_disabled") return result;
+  // Retry ONLY a failure that happened before anything was handed to the
+  // broadcaster (`insufficient_funds` from a UTXO race, `build_failed`: source-tx
+  // fetch / fee / signing). Nothing was signed-and-sent, so a rebuild cannot pay
+  // twice. Every outcome AFTER a broadcast attempt is final here — success,
+  // timeout, held/indeterminate/conflict (`broadcast_unresolved`: the tx may be
+  // live or become live, a rebuilt tx = a new txid = the server DOUBLE-PAYS) and
+  // a definitive rejection (`broadcast_failed`). executeBoot treats them as
+  // no-refund / no-rebuild (the grant was already consumed). See DECISIONS.md
+  // "Server wallet adopts the send ledger (Batch C) + Phase 0 hotfix".
+  if (result.status !== "insufficient_funds" && result.status !== "build_failed") return result;
 
-  // First attempt failed — wait 1s and retry once with fresh UTXO state.
+  // Pre-broadcast failure — wait 1s and retry once with fresh UTXO state.
   // The mutex ensures the retry waits for any in-flight transaction to finish.
-  // Common cause: stale WoC data returned an already-spent UTXO.
   console.warn(
-    `OpenCook: boot split first attempt failed for post ${postId}, retrying in 1s...`,
-    result
+    `OpenCook: boot split could not be built for post ${postId} (${result.status}), retrying in 1s...`
   );
   await new Promise((resolve) => setTimeout(resolve, 1000));
   return buildAndBroadcast(outputs);

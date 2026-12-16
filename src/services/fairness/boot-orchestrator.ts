@@ -24,9 +24,10 @@ export interface BootResult {
   recipients: number;
   error?: string;
   isFree: boolean;
-  // The broadcast TIMED OUT — the boot MAY have landed on-chain. Terminal: the
-  // grant is already consumed and is NOT refunded, and the caller MUST NOT retry
-  // (a retry rebuilds a new tx → the server double-pays). See Phase 2 Build A.
+  // The broadcast was attempted but its fate is unknown (timeout, ARC orphan,
+  // unknown answer, conflict) — the boot MAY be on-chain. Terminal: the grant is
+  // already consumed and is NOT refunded, and the caller MUST NOT retry (a retry
+  // rebuilds a new tx → the server double-pays). Phase 2 Build A + Phase 0.
   indeterminate?: boolean;
 }
 
@@ -223,12 +224,22 @@ export async function executeBoot(
     if (result.status === "success") {
       txid = result.txid;
     } else {
-      // A broadcast TIMEOUT is indeterminate (the tx may have landed); any other
-      // status means it definitively did not broadcast. Both are terminal here.
-      const indeterminate = result.status === "broadcast_timeout";
-      const errorDetail = result.status === "broadcast_failed" ? result.error : result.status;
+      // A broadcast that was attempted but not accepted and not definitively
+      // rejected — timeout, ARC orphan ("held"), unknown answer, or a conflict
+      // (the competitor may be our own earlier payment) — is INDETERMINATE: the
+      // tx may be live or become live. Phase 0: it is not recorded here (Batch C
+      // records it once it resolves) and nothing is rebuilt. Any other status
+      // means it definitively did not (or could not) broadcast. All terminal here.
+      const indeterminate =
+        result.status === "broadcast_timeout" || result.status === "broadcast_unresolved";
+      const errorDetail =
+        result.status === "broadcast_failed" || result.status === "build_failed"
+          ? result.error
+          : result.status === "broadcast_unresolved"
+            ? `${result.outcome} ${result.txid} ${result.code}`.trim()
+            : result.status;
       console.error(
-        `OpenCook: boot split broadcast ${indeterminate ? "TIMED OUT (indeterminate)" : "FAILED"} for post ${postId}: ${errorDetail}`
+        `OpenCook: boot split broadcast ${indeterminate ? "UNRESOLVED (indeterminate)" : "FAILED"} for post ${postId}: ${errorDetail}`
       );
       // Step 8: the free grant was ALREADY consumed before this broadcast and is
       // deliberately NOT refunded here — a broadcast failure/timeout is ambiguous

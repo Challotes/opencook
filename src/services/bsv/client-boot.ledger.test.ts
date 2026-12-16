@@ -281,7 +281,7 @@ describe("client-boot + send ledger", () => {
     expect(() => resent.toHexEF()).not.toThrow();
   });
 
-  it("resolver: a 409 'already recorded' counts as recorded; a rejected re-send releases inputs", async () => {
+  it("resolver: a 409 'already recorded' counts as recorded; a byte-intrinsic rejected re-send releases inputs", async () => {
     const { cb, sl } = await loadModules();
     addFunding(50_000);
     vi.mocked(broadcastTx).mockResolvedValue(ORPHAN as never);
@@ -296,7 +296,7 @@ describe("client-boot + send ledger", () => {
       async (tx: Transaction) =>
         (tx.id("hex") === a.txid
           ? SUCCESS
-          : { status: "error", code: "465", description: "Fee too low" }) as never
+          : { status: "error", code: "461", description: "unlocking scripts invalid" }) as never
     );
     await cb.resolvePendingSends();
     const ledger = sl.getSendLedger();
@@ -591,6 +591,97 @@ describe("client-boot + send ledger", () => {
     } as never);
     await cb.resolvePendingSends();
     expect(ledger.get(held.txid as string)?.state).toBe("released");
+  });
+
+  for (const code of ["465", "467", "471", "472", "473", "474"]) {
+    it(`H2: a time/policy-dependent ${code} after an orphan does NOT release inputs — stays held, post blocked`, async () => {
+      const { cb, sl } = await loadModules();
+      addFunding(50_000);
+      vi.mocked(broadcastTx).mockResolvedValue(ORPHAN as never);
+      const held = await cb.clientSideBoot(WIF, ADDR, 97, SHARES, PRICE);
+      expect(held.status).toBe("pending");
+      const ledger = sl.getSendLedger();
+      expect(ledger.get(held.txid as string)?.hadNonAnswer).toBe(true);
+
+      vi.mocked(broadcastTx).mockResolvedValue({
+        status: "error",
+        code,
+        description: "policy rejection",
+      } as never);
+      await cb.resolvePendingSends();
+      const e = ledger.get(held.txid as string);
+      expect(e?.state).toBe("held");
+      for (const i of e?.inputs ?? []) {
+        expect(ledger.reservedOutpoints().has(`${i.txid}:${i.vout}`)).toBe(true);
+      }
+      expect(cb.hasUnresolvedSendForPost(97)).toBe(true);
+    });
+  }
+
+  it("H2: a policy rejection after an orphan is still freed by the 24h bound", async () => {
+    const { cb, sl } = await loadModules();
+    addFunding(50_000);
+    vi.mocked(broadcastTx).mockResolvedValue(ORPHAN as never);
+    const held = await cb.clientSideBoot(WIF, ADDR, 98, SHARES, PRICE);
+    const ledger = sl.getSendLedger();
+    ledger.update(held.txid as string, { createdAt: Date.now() - TWO_DAYS });
+    vi.mocked(broadcastTx).mockResolvedValue({
+      status: "error",
+      code: "465",
+      description: "Fee too low",
+    } as never);
+    await cb.resolvePendingSends();
+    expect(ledger.get(held.txid as string)?.state).toBe("released");
+  });
+
+  it("H2: the SAME rejection on a first send with no earlier non-answer still releases", async () => {
+    const { cb, sl } = await loadModules();
+    addFunding(50_000);
+    vi.mocked(broadcastTx).mockResolvedValue({
+      status: "error",
+      code: "465",
+      description: "Fee too low",
+    } as never);
+    const r = await cb.clientSideBoot(WIF, ADDR, 99, SHARES, PRICE);
+    expect(r.status).toBe("broadcast_failed");
+    const ledger = sl.getSendLedger();
+    const e = ledger.all().find((x) => x.postId === 99);
+    expect(e?.state).toBe("rejected");
+    expect(e?.hadNonAnswer).toBeFalsy();
+    for (const i of e?.inputs ?? []) {
+      expect(ledger.reservedOutpoints().has(`${i.txid}:${i.vout}`)).toBe(false);
+    }
+  });
+
+  it("H2: a byte-intrinsic rejection (461 / MALFORMED) after an orphan still releases", async () => {
+    const { cb, sl } = await loadModules();
+    addFunding(50_000);
+    vi.mocked(broadcastTx).mockResolvedValue(ORPHAN as never);
+    const held = await cb.clientSideBoot(WIF, ADDR, 100, SHARES, PRICE);
+    vi.mocked(broadcastTx).mockResolvedValue({
+      status: "error",
+      code: "MALFORMED",
+      description: "MALFORMED",
+    } as never);
+    await cb.resolvePendingSends();
+    expect(sl.getSendLedger().get(held.txid as string)?.state).toBe("rejected");
+  });
+
+  it("H2: a pending entry (tab died mid-send) counts as a non-answer on resend", async () => {
+    const { cb, sl } = await loadModules();
+    addFunding(50_000);
+    vi.mocked(broadcastTx).mockResolvedValue(ORPHAN as never);
+    const held = await cb.clientSideBoot(WIF, ADDR, 101, SHARES, PRICE);
+    const ledger = sl.getSendLedger();
+    // Simulate an answer that was never recorded.
+    ledger.update(held.txid as string, { state: "pending", hadNonAnswer: undefined });
+    vi.mocked(broadcastTx).mockResolvedValue({
+      status: "error",
+      code: "465",
+      description: "Fee too low",
+    } as never);
+    await cb.resolvePendingSends();
+    expect(ledger.get(held.txid as string)?.state).toBe("held");
   });
 
   it("M1: 429/5xx confirm answers are not 'answered' — a >24h live entry stays live", async () => {

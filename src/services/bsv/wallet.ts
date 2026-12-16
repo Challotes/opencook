@@ -6,6 +6,8 @@
  */
 
 import { type LockingScript, P2PKH, PrivateKey, SatoshisPerKilobyte, Transaction } from "@bsv/sdk";
+import { type ClassifiedBroadcast, classifyBroadcast } from "@/lib/broadcast-outcome";
+import { broadcastTx } from "./broadcast";
 
 let _serverKey: PrivateKey | null = null;
 
@@ -115,10 +117,28 @@ interface UTXO {
 export type BroadcastResult =
   | { status: "success"; txid: string }
   | { status: "insufficient_funds" }
+  // Failed BEFORE anything was handed to the broadcaster (source-tx fetch, fee,
+  // signing). Nothing left this process, so a caller MAY rebuild and retry.
+  | { status: "build_failed"; error: string }
+  // The network DEFINITIVELY rejected this tx (classifier outcome "rejected").
+  // A broadcast attempt happened: callers must not auto-retry (Phase 0).
   | { status: "broadcast_failed"; error: string }
   // Broadcast timed out — INDETERMINATE: the tx may have landed at ARC. Callers
   // MUST treat this as terminal (no rebuild, no refund). See buildAndBroadcast.
-  | { status: "broadcast_timeout" }
+  | { status: "broadcast_timeout"; txid?: string }
+  // Broadcast answered but NOT accepted and NOT definitively rejected: ARC holds
+  // it as an orphan ("held"), we could not tell ("indeterminate": thrown error,
+  // 5xx, unrecognised 4xx), or a different tx spent an input ("conflict"; the
+  // competitor may be our own earlier payment). Terminal for this attempt,
+  // exactly like broadcast_timeout: no rebuild, no refund, no change chained.
+  // DECISIONS "Server wallet adopts the send ledger (Batch C) + Phase 0 hotfix".
+  | {
+      status: "broadcast_unresolved";
+      outcome: "held" | "indeterminate" | "conflict";
+      txid: string;
+      code: string;
+      competingTxs: string[];
+    }
   // Server spending is disabled via the BSV_WALLET_SPEND_DISABLED kill-switch.
   | { status: "spend_disabled" }
   | { status: "no_wallet" };
@@ -330,12 +350,91 @@ export async function buildAndBroadcast(
 }
 
 /**
+ * After a broadcast that did NOT go live (timeout / held / indeterminate /
+ * conflict): forget any 0-conf change we were chaining on for these inputs.
+ *
+ * Why: if the unresolved tx DID land, those coins are spent, and keeping them
+ * in `_pendingChange` (which `getUtxos` returns without asking WhatsOnChain)
+ * would make every later spend pick the same spent coin and fail. If it did
+ * NOT land, nothing is lost: the coin is the change of an earlier LIVE tx, so
+ * WhatsOnChain lists it and it comes back through the normal fetch (only the
+ * cached source tx is dropped). The reservation itself is released, as on a
+ * timeout; inputs are NOT blacklisted on a mere non-answer (DECISIONS "Broadcast
+ * timeout is INDETERMINATE": blacklisting on a false timeout strands the coin).
+ */
+function forgetPendingChangeFor(utxos: UTXO[]): void {
+  const keys = new Set(utxos.map((u) => utxoKey(u.tx_hash, u.tx_pos)));
+  for (let i = _pendingChange.length - 1; i >= 0; i--) {
+    if (keys.has(utxoKey(_pendingChange[i].tx_hash, _pendingChange[i].tx_pos))) {
+      _pendingChange.splice(i, 1);
+    }
+  }
+}
+
+/**
+ * Conflict: ARC says a DIFFERENT tx spent some of our inputs. Blacklist only
+ * those of OUR inputs that the competing tx(s) actually spend (best-effort
+ * WhatsOnChain lookup), so stale WhatsOnChain data can't hand the same spent
+ * coin to the next payment. This is the half of the old DOUBLE_SPEND self-heal
+ * that never moved money; the other half (rebuilding from fresh coins) is gone —
+ * the competitor may be our OWN earlier attempt at the same payment, and a
+ * rebuild would then pay twice. Nothing is blacklisted when the competitor is
+ * unknown (an unspent coin must not be stranded on a guess).
+ */
+async function blacklistConflictedInputs(utxos: UTXO[], competingTxs: string[]): Promise<void> {
+  const ours = new Set(utxos.map((u) => utxoKey(u.tx_hash, u.tx_pos)));
+  for (const competingTxid of competingTxs) {
+    try {
+      const txRes = await fetchWithTimeout(
+        `https://api.whatsonchain.com/v1/bsv/main/tx/${competingTxid}`,
+        READ_TIMEOUT_MS
+      );
+      if (!txRes.ok) continue;
+      const txData = (await txRes.json()) as { vin?: Array<{ txid: string; vout: number }> };
+      for (const input of txData.vin ?? []) {
+        const k = utxoKey(input.txid, input.vout);
+        if (ours.has(k)) _spent.add(k);
+      }
+    } catch {
+      /* best effort — no blacklist on an unknown competitor */
+    }
+  }
+}
+
+/** Broadcast once, never throwing; a timeout is reported separately (indeterminate). */
+async function broadcastClassified(
+  tx: Transaction
+): Promise<{ timedOut: true } | { timedOut: false; classified: ClassifiedBroadcast }> {
+  try {
+    const result = await withTimeout(broadcastTx(tx), BROADCAST_TIMEOUT_MS);
+    return { timedOut: false, classified: classifyBroadcast(result) };
+  } catch (e) {
+    if (e instanceof TimeoutError) return { timedOut: true };
+    // A thrown broadcast (network error, SDK throw) tells us nothing about
+    // whether ARC got the tx → indeterminate, never "failed".
+    return {
+      timedOut: false,
+      classified: classifyBroadcast(e instanceof Error ? e : new Error(String(e))),
+    };
+  }
+}
+
+/**
  * Internal implementation — caller must hold the mutex.
+ *
+ * Phase 0 rule (DECISIONS "Server wallet adopts the send ledger (Batch C) +
+ * Phase 0 hotfix"): once a signed tx has been handed to the broadcaster it is
+ * NEVER rebuilt here. Every broadcast answer goes through the shared
+ * `classifyBroadcast`:
+ *   live / already_known        → success (change registered, inputs spent)
+ *   held / indeterminate / conflict → `broadcast_unresolved` (terminal, like a
+ *                                  timeout: reservation released, no change)
+ *   rejected                    → `broadcast_failed` (definitive)
+ * Failures before the broadcast call return `build_failed` (safe to retry).
  */
 async function _buildAndBroadcastInner(
   key: PrivateKey,
-  outputs: Array<{ lockingScript: LockingScript; satoshis: number }>,
-  retryCount = 0
+  outputs: Array<{ lockingScript: LockingScript; satoshis: number }>
 ): Promise<BroadcastResult> {
   const totalNeeded = outputs.reduce((sum, o) => sum + o.satoshis, 0) + SERVER_FEE_BUFFER_SATS;
   const utxos = await reserveUtxos(totalNeeded);
@@ -345,8 +444,12 @@ async function _buildAndBroadcastInner(
     return { status: "insufficient_funds" };
   }
 
+  // ── 1. Build + sign. Nothing has left this process yet. ──
+  let tx: Transaction;
+  let changeOutputIndex: number;
+  let hasChangeOutput = true;
   try {
-    const tx = new Transaction();
+    tx = new Transaction();
 
     // Add all reserved UTXOs as inputs
     for (const utxo of utxos) {
@@ -354,7 +457,7 @@ async function _buildAndBroadcastInner(
       if (!sourceTx) {
         console.error(`OpenCook wallet: failed to fetch source tx ${utxo.tx_hash}`);
         releaseUtxos(utxos);
-        return { status: "broadcast_failed", error: "Failed to fetch source transaction" };
+        return { status: "build_failed", error: "Failed to fetch source transaction" };
       }
 
       tx.addInput({
@@ -370,7 +473,7 @@ async function _buildAndBroadcastInner(
     }
 
     // Change output back to server — track its index for 0-conf chaining
-    const changeOutputIndex = tx.outputs.length; // will be at this index after addOutput
+    changeOutputIndex = tx.outputs.length; // will be at this index after addOutput
     tx.addOutput({
       lockingScript: new P2PKH().lock(key.toPublicKey().toAddress()),
       change: true,
@@ -382,118 +485,126 @@ async function _buildAndBroadcastInner(
     // floor after signing → ARC error 465 (hit ~11% of genesis-seed batches at
     // 100; 0 rejections at 110). The extra 10% is rounding headroom.
     await tx.fee(new SatoshisPerKilobyte(110));
-    await tx.sign();
 
     // If the fee consumed all remaining funds the change output will have 0 satoshis.
-    // A 0-sat output is non-standard on BSV — remove it to avoid broadcast rejection.
-    let hasChangeOutput = true;
+    // A 0-sat output is non-standard on BSV — remove it BEFORE signing (removing an
+    // output after signing would invalidate the SIGHASH_ALL signatures).
     const changeOutputAfterFee = tx.outputs[changeOutputIndex];
     if (!changeOutputAfterFee?.satoshis || changeOutputAfterFee.satoshis <= 0) {
       tx.outputs.splice(changeOutputIndex, 1);
       hasChangeOutput = false;
     }
-
-    let broadcastResult: Awaited<ReturnType<typeof tx.broadcast>>;
-    try {
-      broadcastResult = await withTimeout(tx.broadcast(), BROADCAST_TIMEOUT_MS);
-    } catch (e) {
-      if (e instanceof TimeoutError) {
-        // A broadcast timeout is INDETERMINATE — ARC may have accepted the tx and
-        // simply responded slowly. We must NEVER rebuild here: a fresh tx = a new
-        // txid = the server DOUBLE-PAYS. Release the RESERVATION (do NOT blacklist
-        // the inputs: WhatsOnChain reflects on-chain reality, the change output —
-        // if the tx landed — resurfaces via WoC, and any rare stale-WoC reuse is
-        // caught by the double-spend self-heal below). Return a distinct terminal
-        // status; callers must not retry or refund. See DECISIONS.md "Free-boot
-        // path consumes the grant BEFORE paying" + Phase 2 Build A.
-        const txid = tx.id("hex") as string;
-        releaseUtxos(utxos);
-        console.error(
-          `OpenCook wallet: broadcast TIMEOUT (indeterminate) txid=${txid} — not rebuilding (tx may have landed)`
-        );
-        return { status: "broadcast_timeout" };
-      }
-      throw e; // non-timeout rejection → handled by the outer catch (broadcast_failed)
-    }
-
-    if (broadcastResult.status === "success") {
-      const txid = tx.id("hex") as string;
-
-      // Remove the spent UTXOs from pending change and blacklist them so
-      // stale WoC responses don't resurrect them as available.
-      const spentKeys = new Set(utxos.map((u) => utxoKey(u.tx_hash, u.tx_pos)));
-      for (const sk of spentKeys) {
-        _spent.add(sk);
-      }
-      for (let i = _pendingChange.length - 1; i >= 0; i--) {
-        const pendingKey = utxoKey(_pendingChange[i].tx_hash, _pendingChange[i].tx_pos);
-        if (spentKeys.has(pendingKey)) {
-          _pendingChange.splice(i, 1);
-        }
-      }
-
-      // 0-conf chain: register change output as immediately spendable
-      if (hasChangeOutput) {
-        const changeSats = tx.outputs[changeOutputIndex].satoshis;
-        if (changeSats && changeSats > 0) {
-          _pendingChange.push({
-            tx_hash: txid,
-            tx_pos: changeOutputIndex,
-            value: changeSats,
-            sourceTransaction: tx, // Keep the tx object for signing
-          });
-
-          // Cap queues to avoid unbounded growth
-          while (_pendingChange.length > 50) _pendingChange.shift();
-          while (_spent.size > 200) {
-            const first = _spent.values().next().value;
-            if (first) _spent.delete(first);
-          }
-        }
-      }
-
-      // Release the spent UTXOs from reservation (they're consumed now)
-      releaseUtxos(utxos);
-
-      return { status: "success", txid };
-    }
-
-    // Self-heal on double-spend: blacklist the competing tx's inputs and retry (max 3 attempts)
-    const dsResult = broadcastResult as { code?: string; more?: { competingTxs?: string[] } };
-    if (
-      dsResult.code === "DOUBLE_SPEND_ATTEMPTED" &&
-      dsResult.more?.competingTxs?.length &&
-      retryCount < 3
-    ) {
-      console.warn(
-        `OpenCook wallet: double-spend detected, blacklisting competing UTXOs and retrying (attempt ${retryCount + 1}/3)`
-      );
-      for (const competingTxid of dsResult.more.competingTxs) {
-        try {
-          const txRes = await fetchWithTimeout(
-            `https://api.whatsonchain.com/v1/bsv/main/tx/${competingTxid}`,
-            READ_TIMEOUT_MS
-          );
-          if (txRes.ok) {
-            const txData = (await txRes.json()) as { vin?: Array<{ txid: string; vout: number }> };
-            for (const input of txData.vin ?? []) {
-              _spent.add(utxoKey(input.txid, input.vout));
-            }
-          }
-        } catch {
-          /* best effort */
-        }
-      }
-      releaseUtxos(utxos);
-      return _buildAndBroadcastInner(key, outputs, retryCount + 1);
-    }
-
-    releaseUtxos(utxos);
-    console.error("OpenCook: broadcast failed", broadcastResult);
-    return { status: "broadcast_failed", error: String(broadcastResult) };
+    await tx.sign();
   } catch (e) {
     releaseUtxos(utxos);
-    console.error("OpenCook: transaction error", e);
-    return { status: "broadcast_failed", error: e instanceof Error ? e.message : String(e) };
+    console.error("OpenCook: transaction build error (nothing broadcast)", e);
+    return { status: "build_failed", error: e instanceof Error ? e.message : String(e) };
   }
+
+  const txid = tx.id("hex") as string;
+
+  // ── 2. Broadcast ONCE. From here on this payment is never rebuilt. ──
+  const sent = await broadcastClassified(tx);
+
+  if (sent.timedOut) {
+    // A broadcast timeout is INDETERMINATE — ARC may have accepted the tx and
+    // simply responded slowly. NEVER rebuild: a fresh tx = a new txid = the
+    // server DOUBLE-PAYS. Release the reservation (do NOT blacklist the inputs),
+    // stop chaining on any 0-conf change it spent, register no change. Callers
+    // must not retry or refund. See DECISIONS.md "Broadcast timeout is
+    // INDETERMINATE" + "Free-boot path consumes the grant BEFORE paying".
+    releaseUtxos(utxos);
+    forgetPendingChangeFor(utxos);
+    console.error(
+      `OpenCook wallet: broadcast TIMEOUT (indeterminate) txid=${txid} — not rebuilding (tx may have landed)`
+    );
+    return { status: "broadcast_timeout", txid };
+  }
+
+  const c = sent.classified;
+
+  if (c.outcome === "live" || c.outcome === "already_known") {
+    // Remove the spent UTXOs from pending change and blacklist them so
+    // stale WoC responses don't resurrect them as available.
+    const spentKeys = new Set(utxos.map((u) => utxoKey(u.tx_hash, u.tx_pos)));
+    for (const sk of spentKeys) {
+      _spent.add(sk);
+    }
+    forgetPendingChangeFor(utxos);
+
+    // 0-conf chain: register change output as immediately spendable
+    if (hasChangeOutput) {
+      const changeSats = tx.outputs[changeOutputIndex].satoshis;
+      if (changeSats && changeSats > 0) {
+        _pendingChange.push({
+          tx_hash: txid,
+          tx_pos: changeOutputIndex,
+          value: changeSats,
+          sourceTransaction: tx, // Keep the tx object for signing
+        });
+      }
+    }
+
+    // Cap queues to avoid unbounded growth
+    while (_pendingChange.length > 50) _pendingChange.shift();
+    while (_spent.size > 200) {
+      const first = _spent.values().next().value;
+      if (first) _spent.delete(first);
+    }
+
+    // Release the spent UTXOs from reservation (they're consumed now)
+    releaseUtxos(utxos);
+
+    return { status: "success", txid };
+  }
+
+  if (c.outcome === "rejected") {
+    // Definitive: this exact tx can never be accepted — its inputs are free.
+    releaseUtxos(utxos);
+    console.error(`OpenCook: broadcast REJECTED txid=${txid}: ${c.code} ${c.description}`);
+    return { status: "broadcast_failed", error: `${c.code} ${c.description}`.trim() };
+  }
+
+  // held / indeterminate / conflict — terminal for this attempt (no rebuild).
+  if (c.outcome === "conflict") {
+    await blacklistConflictedInputs(utxos, c.competingTxs);
+  }
+  releaseUtxos(utxos);
+  forgetPendingChangeFor(utxos);
+  console.error(
+    `OpenCook wallet: broadcast ${c.outcome.toUpperCase()} txid=${txid} (${c.code} ${c.description}) — not rebuilding`
+  );
+  return {
+    status: "broadcast_unresolved",
+    outcome: c.outcome,
+    txid,
+    code: c.code,
+    competingTxs: c.competingTxs,
+  };
+}
+
+/** Test seam: reset the module's in-memory coin state and cached key. */
+export function __resetWalletForTests(): void {
+  _serverKey = null;
+  _reserved.clear();
+  _pendingChange.length = 0;
+  _spent.clear();
+  _txMutexChain = Promise.resolve();
+}
+
+/** Test seam: snapshot of the in-memory coin state. */
+export function __walletStateForTests(): {
+  reserved: string[];
+  pendingChange: Array<{ tx_hash: string; tx_pos: number; value: number }>;
+  spent: string[];
+} {
+  return {
+    reserved: [..._reserved],
+    pendingChange: _pendingChange.map((u) => ({
+      tx_hash: u.tx_hash,
+      tx_pos: u.tx_pos,
+      value: u.value,
+    })),
+    spent: [..._spent],
+  };
 }
