@@ -1,5 +1,10 @@
 import { type NextRequest, NextResponse } from "next/server";
 import { bootConfirmMessage } from "@/lib/boot-message";
+import {
+  type ClassifiedBroadcast,
+  classifyBroadcast,
+  isNetworkAccepted,
+} from "@/lib/broadcast-outcome";
 import { db } from "@/lib/db";
 import { rateLimit } from "@/lib/rate-limit";
 import { broadcastTx } from "@/services/bsv/broadcast";
@@ -114,32 +119,33 @@ export async function POST(req: NextRequest) {
       return NextResponse.json({ error: "rawTx does not match txid" }, { status: 400 });
     }
 
-    // Server re-broadcasts the signed tx via ARC as an idempotent safety net.
-    // If the client's broadcast succeeded, ARC returns code 257 "already known"
-    // (still success — tx is in mempool). If the client's broadcast silently
-    // failed, ARC accepts the fresh submission. Either way, past this point
-    // the tx is GUARANTEED in ARC's mempool — eliminates phantom recordings.
-    const broadcast = await broadcastTx(parsed);
-    const bcResult = broadcast as {
-      status?: string | number;
-      code?: string | number;
-      description?: string;
-    };
-    const bcCode = String(bcResult.code ?? "").trim();
-    const bcDesc = (bcResult.description ?? "").toLowerCase();
-    const bcAlreadyKnown =
-      broadcast.status !== "success" &&
-      bcCode !== "258" &&
-      !bcDesc.includes("conflict") &&
-      (bcCode === "257" ||
-        /\balready[- ]known\b/.test(bcDesc) ||
-        bcDesc.includes("already in the mempool"));
+    // Server re-broadcasts the signed tx via ARC as an idempotent safety net and
+    // classifies the answer with the SHARED classifier (lib/broadcast-outcome.ts).
+    // We RECORD ONLY a tx the network has (live / already_known). An orphan-held
+    // tx is unverifiable — anyone can fabricate a parent — so held/indeterminate
+    // returns 202 pending and writes NOTHING; the client's send ledger re-sends
+    // the same tx and re-posts this same body later (DECISIONS "Send ledger").
+    // "held" is checked BEFORE conflict, and "missing inputs" is NOT a conflict.
+    let classified: ClassifiedBroadcast;
+    try {
+      classified = classifyBroadcast(await broadcastTx(parsed));
+    } catch (e) {
+      classified = classifyBroadcast(e instanceof Error ? e : new Error(String(e)));
+    }
 
-    if (broadcast.status !== "success" && !bcAlreadyKnown) {
-      if (bcCode === "258" || bcDesc.includes("conflict") || bcDesc.includes("missing inputs")) {
+    if (!isNetworkAccepted(classified)) {
+      const why = `${classified.code} ${classified.description}`.trim();
+      if (classified.outcome === "held" || classified.outcome === "indeterminate") {
         console.warn(
-          `[OpenCook] boot-confirm: TX_CONFLICT for ${txid.slice(0, 16)}… — ${bcDesc || bcCode}`
+          `[OpenCook] boot-confirm: PENDING (${classified.outcome}) for ${txid.slice(0, 16)}… — ${why}`
         );
+        return NextResponse.json(
+          { status: "pending", code: "TX_PENDING", outcome: classified.outcome },
+          { status: 202 }
+        );
+      }
+      if (classified.outcome === "conflict") {
+        console.warn(`[OpenCook] boot-confirm: TX_CONFLICT for ${txid.slice(0, 16)}… — ${why}`);
         return NextResponse.json(
           {
             error: "Transaction conflicts with chain (inputs already spent)",
@@ -148,12 +154,11 @@ export async function POST(req: NextRequest) {
           { status: 409 }
         );
       }
-      console.warn(
-        `[OpenCook] boot-confirm: ARC_UNAVAILABLE for ${txid.slice(0, 16)}… — ${bcDesc || bcCode}`
-      );
+      // rejected — definitive; the tx can never be accepted.
+      console.warn(`[OpenCook] boot-confirm: TX_REJECTED for ${txid.slice(0, 16)}… — ${why}`);
       return NextResponse.json(
-        { error: "Could not confirm broadcast, please retry", code: "ARC_UNAVAILABLE" },
-        { status: 503 }
+        { error: "Transaction was rejected by the network", code: "TX_REJECTED" },
+        { status: 422 }
       );
     }
 
@@ -281,50 +286,71 @@ export async function POST(req: NextRequest) {
       return { address, sats: v.sats, payoutType: "pool_share", recipientPubkey: "" };
     });
 
-  // All SQLite writes wrapped in a single transaction
-  db.transaction(() => {
-    // Close the current bootboard holder
-    db.prepare(`
+  // All SQLite writes wrapped in a single transaction. The replay check at the
+  // top runs before several awaits, so two concurrent confirms for the SAME txid
+  // can both pass it. better-sqlite3 transactions are synchronous (no
+  // interleaving), so re-checking INSIDE the transaction makes exactly one
+  // request record; the other gets the same clean 409 as a later replay. The
+  // UNIQUE(txid, recipient_address) index is the backstop.
+  let recorded: boolean;
+  try {
+    recorded = db.transaction((): boolean => {
+      const already = db.prepare("SELECT id FROM payouts WHERE txid = ? LIMIT 1").get(txid.trim());
+      if (already) return false;
+
+      // Close the current bootboard holder
+      db.prepare(`
       UPDATE bootboard SET held_until = datetime('now')
       WHERE held_until IS NULL
     `).run();
 
-    // Insert the new bootboard entry.
-    // boosted_by = BSV address (used for activity feed queries by address)
-    // boosted_by_name = human-readable display name (anon_XXXX)
-    const bootboardInsert = db
-      .prepare(`
+      // Insert the new bootboard entry.
+      // boosted_by = BSV address (used for activity feed queries by address)
+      // boosted_by_name = human-readable display name (anon_XXXX)
+      const bootboardInsert = db
+        .prepare(`
       INSERT INTO bootboard (post_id, boosted_by, boosted_by_name) VALUES (?, ?, ?)
     `)
-      .run(postId, booterAddress, displayName);
+        .run(postId, booterAddress, displayName);
 
-    // Use the unique bootboard row ID as bootEventId so multiple boots on the
-    // same post each get their own payout set — prevents double-counting in earnings.
-    const bootEventId = bootboardInsert.lastInsertRowid as number;
+      // Use the unique bootboard row ID as bootEventId so multiple boots on the
+      // same post each get their own payout set — prevents double-counting in earnings.
+      const bootEventId = bootboardInsert.lastInsertRowid as number;
 
-    // Update or create boot_grants (paid boot — increment total_boots only)
-    const existing = db
-      .prepare("SELECT pubkey FROM boot_grants WHERE pubkey = ?")
-      .get(booterAddress);
+      // Update or create boot_grants (paid boot — increment total_boots only)
+      const existing = db
+        .prepare("SELECT pubkey FROM boot_grants WHERE pubkey = ?")
+        .get(booterAddress);
 
-    if (existing) {
-      db.prepare("UPDATE boot_grants SET total_boots = total_boots + 1 WHERE pubkey = ?").run(
-        booterAddress
-      );
+      if (existing) {
+        db.prepare("UPDATE boot_grants SET total_boots = total_boots + 1 WHERE pubkey = ?").run(
+          booterAddress
+        );
+      } else {
+        db.prepare(
+          "INSERT INTO boot_grants (pubkey, free_boots_used, total_boots) VALUES (?, 0, 1)"
+        ).run(booterAddress);
+      }
+
+      // Record payouts FROM the verified on-chain outputs (Finding 6) — the earnings
+      // ledger reflects what was actually paid, not a recomputed (drift-prone) split.
+      for (const p of chainPayouts) {
+        db.prepare(
+          "INSERT INTO payouts (boot_event_id, recipient_pubkey, recipient_address, amount_sats, payout_type, txid) VALUES (?, ?, ?, ?, ?, ?)"
+        ).run(bootEventId, p.recipientPubkey, p.address, p.sats, p.payoutType, txid);
+      }
+      return true;
+    })();
+  } catch (e) {
+    if ((e as { code?: string }).code === "SQLITE_CONSTRAINT_UNIQUE") {
+      recorded = false;
     } else {
-      db.prepare(
-        "INSERT INTO boot_grants (pubkey, free_boots_used, total_boots) VALUES (?, 0, 1)"
-      ).run(booterAddress);
+      throw e;
     }
-
-    // Record payouts FROM the verified on-chain outputs (Finding 6) — the earnings
-    // ledger reflects what was actually paid, not a recomputed (drift-prone) split.
-    for (const p of chainPayouts) {
-      db.prepare(
-        "INSERT INTO payouts (boot_event_id, recipient_pubkey, recipient_address, amount_sats, payout_type, txid) VALUES (?, ?, ?, ?, ?, ?)"
-      ).run(bootEventId, p.recipientPubkey, p.address, p.sats, p.payoutType, txid);
-    }
-  })();
+  }
+  if (!recorded) {
+    return NextResponse.json({ error: "Transaction already recorded" }, { status: 409 });
+  }
 
   return NextResponse.json({ success: true });
 }

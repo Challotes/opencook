@@ -467,3 +467,146 @@ describe("boot-confirm route — happy path", () => {
     }
   });
 });
+
+describe("boot-confirm route — send-ledger outcomes (record only live txs)", () => {
+  let ipN = 0;
+  const ip = () => `172.16.9.${++ipN}`;
+
+  beforeEach(() => {
+    truncateTables();
+    vi.clearAllMocks();
+    vi.mocked(getServerAddress).mockReturnValue(TEST_PLATFORM_ADDR);
+  });
+
+  async function validBody() {
+    const creatorKey = PrivateKey.fromRandom();
+    const creatorAddr = creatorKey.toPublicKey().toAddress().toString();
+    const postId = insertSignedPost(creatorKey.toPublicKey().toString());
+    const { txHex, txid, booterKey } = await buildValidBootTx(TEST_PLATFORM_ADDR, creatorAddr);
+    return {
+      txid,
+      body: {
+        postId,
+        txid,
+        rawTx: txHex,
+        booterPubkey: booterKey.toPublicKey().toString(),
+        signature: signBootMessage(booterKey, postId, txid),
+        booterName: "anon_ledger",
+      },
+    };
+  }
+
+  const countRows = (txid: string) =>
+    (db.prepare("SELECT COUNT(*) AS n FROM payouts WHERE txid = ?").get(txid) as { n: number }).n;
+  const countBootboard = () =>
+    (db.prepare("SELECT COUNT(*) AS n FROM bootboard").get() as { n: number }).n;
+
+  it("orphan-held re-broadcast → 202 pending, writes NOTHING", async () => {
+    vi.mocked(broadcastTx).mockResolvedValue({
+      status: "error",
+      code: "SEEN_IN_ORPHAN_MEMPOOL",
+      description: "SEEN_IN_ORPHAN_MEMPOOL",
+    } as never);
+    const { txid, body } = await validBody();
+    const res = await POST(makeRequest(body, ip()));
+    expect(res.status).toBe(202);
+    expect((await res.json()).status).toBe("pending");
+    expect(countRows(txid)).toBe(0);
+    expect(countBootboard()).toBe(0);
+  });
+
+  it("thrown broadcast (network) → 202 pending, writes nothing", async () => {
+    vi.mocked(broadcastTx).mockRejectedValue(new Error("ECONNRESET"));
+    const { txid, body } = await validBody();
+    const res = await POST(makeRequest(body, ip()));
+    expect(res.status).toBe(202);
+    expect(countRows(txid)).toBe(0);
+  });
+
+  it("'missing inputs' is no longer TX_CONFLICT → 202 pending", async () => {
+    vi.mocked(broadcastTx).mockResolvedValue({
+      status: "error",
+      code: "462",
+      description: "Missing inputs",
+    } as never);
+    const { txid, body } = await validBody();
+    const res = await POST(makeRequest(body, ip()));
+    expect(res.status).toBe(202);
+    expect((await res.json()).code).not.toBe("TX_CONFLICT");
+    expect(countRows(txid)).toBe(0);
+  });
+
+  it("real conflict → 409 TX_CONFLICT, writes nothing", async () => {
+    vi.mocked(broadcastTx).mockResolvedValue({
+      status: "error",
+      code: "DOUBLE_SPEND_ATTEMPTED",
+      description: "DOUBLE_SPEND_ATTEMPTED",
+      more: { competingTxs: ["e".repeat(64)] },
+    } as never);
+    const { txid, body } = await validBody();
+    const res = await POST(makeRequest(body, ip()));
+    expect(res.status).toBe(409);
+    expect((await res.json()).code).toBe("TX_CONFLICT");
+    expect(countRows(txid)).toBe(0);
+  });
+
+  it("definitive rejection → 422 TX_REJECTED, writes nothing", async () => {
+    vi.mocked(broadcastTx).mockResolvedValue({
+      status: "error",
+      code: "465",
+      description: "Fee too low",
+    } as never);
+    const { txid, body } = await validBody();
+    const res = await POST(makeRequest(body, ip()));
+    expect(res.status).toBe(422);
+    expect((await res.json()).code).toBe("TX_REJECTED");
+    expect(countRows(txid)).toBe(0);
+  });
+
+  it("live → 200 recorded; the same body re-sent later → clean 409 'already recorded'", async () => {
+    vi.mocked(broadcastTx).mockResolvedValue(ARC_SUCCESS as never);
+    const { txid, body } = await validBody();
+    const res = await POST(makeRequest(body, ip()));
+    expect(res.status).toBe(200);
+    expect(countRows(txid)).toBeGreaterThan(0);
+    expect(countBootboard()).toBe(1);
+
+    vi.mocked(broadcastTx).mockResolvedValue(ARC_ALREADY_KNOWN as never);
+    const again = await POST(makeRequest(body, ip()));
+    expect(again.status).toBe(409);
+    const j = await again.json();
+    expect(j.error).toMatch(/already recorded/i);
+    expect(j.code).not.toBe("TX_CONFLICT");
+    expect(countBootboard()).toBe(1);
+  });
+
+  it("held first, then live on a later re-post → recorded exactly once", async () => {
+    const { txid, body } = await validBody();
+    vi.mocked(broadcastTx).mockResolvedValueOnce({
+      status: "error",
+      code: "SEEN_IN_ORPHAN_MEMPOOL",
+      description: "SEEN_IN_ORPHAN_MEMPOOL",
+    } as never);
+    expect((await POST(makeRequest(body, ip()))).status).toBe(202);
+    vi.mocked(broadcastTx).mockResolvedValueOnce(ARC_SUCCESS as never);
+    expect((await POST(makeRequest(body, ip()))).status).toBe(200);
+    expect(countBootboard()).toBe(1);
+    expect(countRows(txid)).toBe(2);
+  });
+
+  it("two concurrent confirms for the same txid → one record, the other a clean 409 (not 500)", async () => {
+    vi.mocked(broadcastTx).mockImplementation(
+      () => new Promise((r) => setTimeout(() => r(ARC_SUCCESS as never), 20))
+    );
+    const { txid, body } = await validBody();
+    const [a, b] = await Promise.all([
+      POST(makeRequest(body, ip())),
+      POST(makeRequest(body, ip())),
+    ]);
+    const statuses = [a.status, b.status].sort();
+    expect(statuses).toEqual([200, 409]);
+    expect(countBootboard()).toBe(1);
+    // Payout rows match a single recording (platform + creator).
+    expect(countRows(txid)).toBe(2);
+  });
+});
