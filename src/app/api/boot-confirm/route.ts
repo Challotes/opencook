@@ -123,7 +123,8 @@ export async function POST(req: NextRequest) {
     // classifies the answer with the SHARED classifier (lib/broadcast-outcome.ts).
     // We RECORD ONLY a tx the network has (live / already_known). An orphan-held
     // tx is unverifiable — anyone can fabricate a parent — so held/indeterminate
-    // returns 202 pending and writes NOTHING; the client's send ledger re-sends
+    // (and anything else not network-accepted except a conflict) returns 202
+    // pending and writes NOTHING; the client's send ledger re-sends
     // the same tx and re-posts this same body later (DECISIONS "Send ledger").
     // "held" is checked BEFORE conflict, and "missing inputs" is NOT a conflict.
     let classified: ClassifiedBroadcast;
@@ -135,15 +136,6 @@ export async function POST(req: NextRequest) {
 
     if (!isNetworkAccepted(classified)) {
       const why = `${classified.code} ${classified.description}`.trim();
-      if (classified.outcome === "held" || classified.outcome === "indeterminate") {
-        console.warn(
-          `[OpenCook] boot-confirm: PENDING (${classified.outcome}) for ${txid.slice(0, 16)}… — ${why}`
-        );
-        return NextResponse.json(
-          { status: "pending", code: "TX_PENDING", outcome: classified.outcome },
-          { status: 202 }
-        );
-      }
       if (classified.outcome === "conflict") {
         console.warn(`[OpenCook] boot-confirm: TX_CONFLICT for ${txid.slice(0, 16)}… — ${why}`);
         return NextResponse.json(
@@ -154,11 +146,19 @@ export async function POST(req: NextRequest) {
           { status: 409 }
         );
       }
-      // rejected — definitive; the tx can never be accepted.
-      console.warn(`[OpenCook] boot-confirm: TX_REJECTED for ${txid.slice(0, 16)}… — ${why}`);
+      // held / indeterminate / rejected → 202 pending, write NOTHING. Even a
+      // "rejected" answer is not terminal HERE: this re-broadcast is plain hex
+      // with no source txs, so ARC can refuse it (460 / 401 / 403 / 404 / a
+      // parent it can't see) for a tx the client already saw live. We must not
+      // send EF server-side either — the source txs would come from the client,
+      // and a fabricated parent could get an unverifiable tx accepted. The
+      // client keeps re-posting the same body (bounded by its 24h ledger expiry).
+      console.warn(
+        `[OpenCook] boot-confirm: PENDING (${classified.outcome}) for ${txid.slice(0, 16)}… — ${why}`
+      );
       return NextResponse.json(
-        { error: "Transaction was rejected by the network", code: "TX_REJECTED" },
-        { status: 422 }
+        { status: "pending", code: "TX_PENDING", outcome: classified.outcome },
+        { status: 202 }
       );
     }
 

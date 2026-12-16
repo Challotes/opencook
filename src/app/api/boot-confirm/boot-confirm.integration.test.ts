@@ -550,7 +550,39 @@ describe("boot-confirm route — send-ledger outcomes (record only live txs)", (
     expect(countRows(txid)).toBe(0);
   });
 
-  it("definitive rejection → 422 TX_REJECTED, writes nothing", async () => {
+  it("ARC 460 (not extended format) on the plain-hex re-broadcast → 202 pending, writes nothing", async () => {
+    vi.mocked(broadcastTx).mockResolvedValue({
+      status: "error",
+      code: "460",
+      description: "Transaction is not in extended format",
+    } as never);
+    const { txid, body } = await validBody();
+    const res = await POST(makeRequest(body, ip()));
+    expect(res.status).toBe(202);
+    const j = await res.json();
+    expect(j.status).toBe("pending");
+    expect(j.code).not.toBe("TX_REJECTED");
+    expect(countRows(txid)).toBe(0);
+    expect(countBootboard()).toBe(0);
+  });
+
+  it.each([
+    "401",
+    "403",
+    "404",
+  ])("ARC %s on the re-broadcast → 202 pending, writes nothing", async (code) => {
+    vi.mocked(broadcastTx).mockResolvedValue({
+      status: "error",
+      code,
+      description: "nope",
+    } as never);
+    const { txid, body } = await validBody();
+    const res = await POST(makeRequest(body, ip()));
+    expect(res.status).toBe(202);
+    expect(countRows(txid)).toBe(0);
+  });
+
+  it("even a definitive ARC rejection (465) is never terminal server-side → 202, writes nothing", async () => {
     vi.mocked(broadcastTx).mockResolvedValue({
       status: "error",
       code: "465",
@@ -558,9 +590,9 @@ describe("boot-confirm route — send-ledger outcomes (record only live txs)", (
     } as never);
     const { txid, body } = await validBody();
     const res = await POST(makeRequest(body, ip()));
-    expect(res.status).toBe(422);
-    expect((await res.json()).code).toBe("TX_REJECTED");
+    expect(res.status).toBe(202);
     expect(countRows(txid)).toBe(0);
+    expect(countBootboard()).toBe(0);
   });
 
   it("live → 200 recorded; the same body re-sent later → clean 409 'already recorded'", async () => {
