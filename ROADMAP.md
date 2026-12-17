@@ -101,7 +101,7 @@
 - [ ] Deferred activation prompt (nudge at earnings threshold) — future
 - [ ] Session timeout for encrypted identities (auto-lock after inactivity) — future
 - [ ] Device sync via QR code (faster identity import between devices) — future
-- [ ] PBKDF2 increase to 600k iterations: R1 (read-both) built 2026-12-16; R2 (write 600k) pending. See "Next up".
+- [ ] PBKDF2 increase to 600k iterations: R1 (read-both) LIVE 2026-12-16; R2 (write 600k) pending. See "Next up".
 
 ## Phase 5: Self-Funded Posting — PARTIAL
 
@@ -339,15 +339,18 @@ A boost went out while ARC was holding its parent tx as an orphan; the old code 
 - [x] Owner decisions (2026-12-16): a boost no longer free at send time goes to paid — CONFIRMED; the in-memory retap guard — REMOVED (the send ledger is the one in-flight check)
 - [ ] Deferred: opportunistic callers skip when the wallet is busy (free boosts can queue behind resolver work); test reset seams; DB-backed daily ceiling; BSV Broadcaster migration
 
-## Next up (order agreed 2026-12-16)
+## Next up (updated 2026-12-17)
 
-1. **Fork batch D — stronger passphrase hashing (PBKDF2).** Release 1 reads old + new formats; release 2 writes the new one, so nobody is locked out. Phone-test sign-in + recovery file after each.
-   - [x] **R1 (read-both) built 2026-12-16** on branch `feat/pbkdf2-read-both`. Not pushed. Next: owner review, then the phone test, then merge and deploy.
-   - [ ] R2 (write `enc2:` at 600k), 2–4 weeks after R1 is live, after a cheap-Android timing check.
-2. **Fork batch E — framework + security patches.** Next.js bump (regenerated lockfile), dependency audit fixes, dev-only CSP tidy, Dockerfile `npm ci`.
-   - [x] **Built 2026-12-16** on branch `deps/batch-e-next-16.5.2` (Next 16.5.2, `npm audit` 0, dev-only `unsafe-eval`). Audited. The `npm ci` build change was held back to ship as its own later deploy.
-3. **Contribution template repo** for other OpenCook projects.
-4. **Small fixes:** Genesis-button blank-feed bug; the deferred items above.
+**Live 2026-12-16:** deploys 1-5 (booter-funded boot-confirm, PBKDF2 R1, stale-page refresh, Next 16.5.2 + audit 0, ARC status counters). Review gates per kind of change are in DECISIONS.
+
+**Safety track: PAUSED while feature work runs. Resume here, in this order:**
+1. **WhatsOnChain 429 retry** in `wallet.ts` (`readWocUnspent`, `getSourceTransaction`): about 2 retries, jitter, within the existing 10s deadline. Its own deploy. (The cause of the intermittent `balance_read_failed` health issue.)
+2. **`npm ci` build change** (held back from batch E, commit a562b2e): its own deploy. Railway builds from the Dockerfile.
+3. **Broadcaster:** first make the broadcaster switchable by a setting (~1-2 days), then decide on the full BSV Broadcaster migration (~6-8 days, staged), ideally with an outside BSV opinion.
+4. **ARC "2xx = live" fix (audit F1):** decided from the `/api/health` `arcStatus` counts (read and tallied before every push, since they reset on deploy). Either standalone or folded into the broadcaster migration. Pre-build audit changes: no in-place resend on a weak success, resolver backoff, a browser check before the 24h release of a paid boost.
+5. **PBKDF2 R2** (write `enc2:` at 600k): 2-4 weeks after R1 went live (2026-12-16), after a cheap-Android timing check.
+6. **Small fixes:** recovery-file `</script>` escape in name/hint; `Credit-for:` for b53cab0; an index on `posts.content_id`; Genesis-button blank-feed bug.
+7. **Contribution template repo** for other OpenCook projects.
 
 ## Collectibles (display-only ordinals/tokens) — FOUNDATION BUILT 2026-08-16
 
