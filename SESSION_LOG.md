@@ -2,6 +2,13 @@
 
 > Short summaries of each working session. AI agents: add an entry before ending any significant session.
 
+## 2026-12-17 — Share card, step 1 (branch `feat/share-card`)
+
+- **Category:** feature (link preview). Built in the safe clone, dummy env. **Not pushed.** `robots.ts` untouched.
+- **Files:** new `src/app/opengraph-image.tsx` (static `ImageResponse`), `src/app/og/` (4 Geist TTFs + `OFL.txt`), `src/app/layout.tsx` (`metadataBase`, og url/siteName/type, `twitter.card`). Title/description text unchanged.
+- **Checked:** unit 535, integration 113, lint, tsc clean; build with a non-existent `DATABASE_PATH` stays in-memory and `/opengraph-image` is static; served meta tags are absolute `https://www.opencook.fun/...`; PNG about 32 KB.
+- **Next:** owner reviews the image and title/description wording; step 2 (gated) is letting preview bots past `robots.ts`.
+
 ## 2026-12-16 — ARC txStatus counters, log-only (branch `obs/arc-status-counts`)
 
 - **Category:** observability (F1 evidence step, auditor's required change #1). Built in the safe clone with dummy env. **Not pushed.** No behaviour change: `classifyBroadcast` untouched, no return value or control flow changed, browser and `send-flow.ts` untouched.
