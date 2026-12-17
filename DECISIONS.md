@@ -73,6 +73,10 @@ Raising the passphrase KDF from 100k to 600k PBKDF2-SHA256 iterations ships in *
 - **No upgrade-on-unlock (dropped from the fork).** The fork re-encrypted on unlock by rebuilding the store from a snapshot taken before an `await`, with no compare-and-swap. A restore or passphrase change in another tab during the derive would be overwritten (lost update), and the write's `storage` event signs other tabs out. Consequence: existing users stay at 100k after R2 until they change their passphrase, and files saved before R2 stay 100k. R2 protects new material only. A CAS-guarded upgrade could be an R3.
 - `fileVersion` stays 1. `identity.ts` and CSP are unchanged. The fork's unrelated `next.config.ts` `img-src https:` relaxation was dropped.
 
+## Broadcaster: switchable by a setting now, full migration later (settled 2026-12-17)
+
+BSV Association guidance says apps should broadcast via the BSV Broadcaster rather than legacy ARC. No ARC retirement date exists, and nothing is broken today. **Decision:** put every broadcast behind ONE seam whose provider is picked by a setting (~1-2 days), so a retirement or an outage can be answered with a config change and a short follow-up instead of an emergency. The full staged migration (~6-8 days: EF everywhere, provisional answers polled until seen, different status codes) is deferred until ARC announces retirement or fails, or traffic makes it worth it. Get an outside BSV opinion before it. Audit F1 (ARC "2xx = live") is then fixed on ARC, using the `/api/health` `arcStatus` evidence. This supersedes the "migrate next" ordering, not the earlier "ARC everywhere" choice, which stays the default provider.
+
 ## Review gates per kind of change (settled 2026-12-16, two-agent reviewed)
 
 Classify a change by the RISKIEST file it touches, not by its label.
