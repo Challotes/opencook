@@ -90,6 +90,7 @@ Classify a change by the RISKIEST file it touches, not by its label.
 - **Dependency / framework updates:** the owner sees a five-line plan first (what changes, why, what could break, how we'd notice, how we undo it). A major jump, or any change to `@bsv/sdk` or `better-sqlite3`, gets the money process. After the build an auditor reads the lockfile diff (new packages, majors, install scripts, Linux native packages present).
 - **UX / copy:** design agreed with the owner; an auditor only if it touches sign-in, passphrase, recovery, or the post/boost buttons.
 - **Docs:** no gate beyond the personal-info and unbuilt-ideas check.
+- **Railway volume backup before a push (owner's plan has a limited number of backups):** REQUIRED when the change touches money/keys, the database (schema, migrations, data), the build/start pipeline (`Dockerfile`, `railway.toml`, seed script) or a framework/dependency update. SKIPPED for design, copy, images and docs-only deploys.
 - **Always:** an independent auditor reviews the finished diff before ANY push; one risky change per deploy, so a failure is attributable; after a push, confirm the deploy actually succeeded and check `/api/health` (Railway's own healthcheck is the static `/`, which can't see a bad database).
 
 ## ARC txStatus counters: the F1 evidence step (2026-12-16)
