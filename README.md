@@ -2,6 +2,8 @@
 
 **A platform that builds itself, then lets anyone do the same.**
 
+Live at **[opencook.fun](https://www.opencook.fun)**.
+
 Post an idea. It gets logged on-chain. A fairness system watches who contributed what. When someone pays to spotlight a post, that payment splits instantly across every contributor — in a single transaction, directly to their address, with every sat accounted for in an OP_RETURN audit trail on BSV.
 
 That's the whole thing. Everything else is iteration.
@@ -12,11 +14,11 @@ That's the whole thing. Everything else is iteration.
 
 Most platforms extract value from contributors and keep it, distributing returns only to shareholders or the founding team.
 
-The person in Lagos with a brilliant idea but no money for a patent earns the same as the ex-Google architect. The teenager with vibes earns the same as the expert with credentials. An anonymous user posting as `anon_k` gets the same credit as anyone else.
+The person in Lagos with a brilliant idea but no money for a patent gets the same credit as the ex-Google architect. The teenager with vibes gets the same credit as the expert with credentials. An anonymous user posting as `anon_k` gets the same credit as anyone else.
 
 **OpenCook doesn't care who you are. It cares what you did.**
 
-On-chain timestamps are the arbiter. Who posted first is a fact, not an opinion. You show up, contribute, and the system tracks it permanently — across key rotations, across forks, across whatever projects get built on top.
+On-chain timestamps are the arbiter. Who posted first is a fact, not an opinion. You show up, contribute, and the system tracks it permanently — across sessions, across forks, across whatever projects get built on top.
 
 ---
 
@@ -69,7 +71,7 @@ ANTHROPIC_API_KEY=sk-ant-...
 BSV_SERVER_WIF=L1...
 ```
 
-Without any keys, posts save to local SQLite and boots split payments normally. Add `BSV_SERVER_WIF` and every post gets an OP_RETURN fingerprint you can verify on WhatsOnChain. Add `ANTHROPIC_API_KEY` and the AI chat agent comes alive with full awareness of the project's direction, decisions, and codebase.
+Without any keys, posts save to local SQLite, and paid boosts work from a funded browser account. Add `BSV_SERVER_WIF` and every post gets an OP_RETURN fingerprint you can verify on WhatsOnChain, and free boosts work (the server wallet pays for them). Add `ANTHROPIC_API_KEY` and the AI chat agent comes alive with full awareness of the project's direction, decisions, and codebase.
 
 ---
 
@@ -90,9 +92,9 @@ AI agents are instructed to update these files as they work, so the documentatio
 
 ## The prior art angle
 
-We could have patented this. The Agentic Fairness Protocol, the trustless split payments, the zero-friction identity with on-chain key migration — these are genuinely novel combinations. Independent prior art research confirmed it.
+We could have patented this. The Agentic Fairness Protocol, the trustless split payments, the zero-friction identity (with on-chain key migration, since removed) — independent prior art research found these to be novel combinations.
 
-We put them on-chain instead. By publishing on-chain, we created prior art that blocks future patents on these ideas — the timestamps are permanent, publicly verifiable on BSV, and owned by everyone who contributed to building them.
+We put them on-chain instead. Publishing on-chain created dated prior art for these designs — the timestamps are permanent, publicly verifiable on BSV, and open for everyone to build on.
 
 Do you get it, anon? The system is the publication. The chain is the record.
 

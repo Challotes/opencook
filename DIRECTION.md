@@ -21,7 +21,7 @@ The person in Lagos with a brilliant idea but no money for a patent. The ex-Goog
 
 **OpenCook doesn't care who you are. It cares what you did.**
 
-Every contribution is timestamped on-chain. An anonymous user posting as `anon_k` gets the same credit as anyone else. No resumes, no interviews, no gatekeepers. You contribute, you're credited, you earn. The poorest person with the best idea earns the same as the richest person with the same idea.
+Every contribution is timestamped on-chain. An anonymous user posting as `anon_k` gets the same credit as anyone else. No resumes, no interviews, no gatekeepers. You contribute, you're credited. The poorest person with the best idea gets exactly the same credit as the richest person with the same idea.
 
 This is a permissionless global workforce:
 - The idea people who can't code but know exactly what should exist
@@ -39,7 +39,7 @@ The endgame isn't one platform. It's a universal system where **whoever contribu
 
 An idea posted on-chain has a timestamp. If someone codes that idea later, the original poster gets credit — the idea came first. If code exists before someone posts it as an idea, the coder gets credit. On-chain timestamps are the arbiter. No disputes, no committees, no politics.
 
-This works across forks. OpenCook is open source. Anyone can fork it, improve it, launch their own version. That's not a threat — it's the model working. Contributors don't pick sides. They post ideas, write code, and earn proportionally from every project that uses their contribution. The best projects attract the most activity. Competition drives quality, not lock-in.
+This works across forks. OpenCook is open source. Anyone can fork it, improve it, launch their own version. That's not a threat — it's the model working. Contributors don't pick sides. They post ideas, write code, and are credited by the same rules in every project that uses their contribution. The best projects attract the most activity. Competition drives quality, not lock-in.
 
 **How it works:**
 - Every contribution is timestamped on-chain (posts, code commits linked to BSV identity)
@@ -68,6 +68,7 @@ OpenCook is the first project built on this model — the proof that it works be
 - Fairness Phase 1 (now): Fairness rewards posts and boots. Proves the mechanics work. Rules are being refined.
 - Fairness Phase 2: Fairness starts tracking real contributions — code that ships, ideas that get built, bugs that get fixed. The AI agent evaluates actual impact, not just activity.
 - Fairness Phase 3: The AI adjusts its own parameters within bounded ranges. Boot signals are one input into governance alongside project owners and human oversight. The balance between agentic and human control will evolve.
+- Fairness Phase 4: Fully agentic — the agent sets the parameters and humans step in only on disputes (matches FAIRNESS.md).
 
 **Important for contributors:**
 - The existing fairness splits are a working prototype, not the final system
@@ -107,11 +108,11 @@ Once the platform works, any post can become its own project. Someone posts an i
 
 It doesn't matter what the idea is. The model works for anything:
 
-- **A travel app** — "locals should review restaurants, not tourists." Someone posts it, it gets booted, a project spawns. A designer contributes the UI. A developer builds the backend. The person who posted the original idea earns from the project forever — because they were first and it's provable.
+- **A travel app** — "locals should review restaurants, not tourists." Someone posts it, it gets booted, a project spawns. A designer contributes the UI. A developer builds the backend. The original idea is on-chain with a timestamp, so who was first is provable.
 - **A music platform** — "artists should own their distribution." Every listen splits revenue: the artist, the person who had the idea, the developers who built it, the designer who made it beautiful. All in one transaction.
 - **Social media** — "users should own the algorithm." Spawns, contributors build it, the fairness system distributes revenue to everyone who helped. No venture capital needed.
-- **A cooking community** — recipe creators earn when their recipes get used. Meal planning apps spawn from it. Revenue flows back to the original contributors.
-- **Anything** — a marketplace, a booking system, a game, a tool. The subject doesn't matter. The model is the same: post the idea, build it together, earn proportionally.
+- **A cooking community** — recipe creators are credited when their recipes get used. Meal planning apps spawn from it, and the credit traces back to the original contributors.
+- **Anything** — a marketplace, a booking system, a game, a tool. The subject doesn't matter. The model is the same: post the idea, build it together, every contribution credited.
 
 ### How project ownership works
 
@@ -124,11 +125,11 @@ The person who spawns a project becomes the project owner. They can:
 
 ### Yeah, we pump. We pump real value.
 
-There's no OpenCook token. No presale. No "buy our coin." The value IS the contribution. You earn by doing, not by speculating.
+There's no OpenCook token. No presale. No "buy our coin." The value IS the contribution. Credit comes from doing, not from speculating.
 
-If a project owner wants to issue their own token on their spawned project — loyalty points, governance tokens, whatever — that's their choice. But the base layer is always: real work → real payment. The fairness system pays in real money (BSV), not promises.
+If a project owner wants to issue their own token on their spawned project — loyalty points, governance tokens, whatever — that's their choice. But the base layer is always: real work, recorded on-chain. When boosts split, they split in BSV, not in a token.
 
-You can sit on the platform and talk. You can share ideas. You can contribute code. You can just have vibes. It's all signal. The system tracks what matters and the money follows.
+You can sit on the platform and talk. You can share ideas. You can contribute code. You can just have vibes. It's all signal. The system tracks what matters.
 
 ## Open Source Strategy
 

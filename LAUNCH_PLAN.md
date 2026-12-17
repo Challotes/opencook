@@ -5,7 +5,7 @@
 > Comprehensive launch readiness plan covering mobile polish, in-app browser handling, install/notifications flow, and the QR device-sync layer.
 >
 > Authored: 2026-05-09 (brainstorming session). Final synthesis: 2026-05-10.
-> Status: pre-implementation. Two rounds of agent review complete; ready for build.
+> Status (2026-12-17): Buckets 1, 2, 3a and 5 shipped; the site is live (quiet launch). 3b, 4 and 6 are still open.
 >
 > **Read order:** CLAUDE.md → ROADMAP.md → DECISIONS.md → this file → SESSION_LOG.md
 
@@ -19,8 +19,8 @@
 | 2 — In-app browser handling | ✅ DONE (2026-06-30) | **Final form: client-side read-only live feed + detection-independent value-gate** (NOT a splash, NOT a hard block — both earlier designs superseded). In-app WebViews detected in `IdentityContext` (`isInAppBrowserClient()` = `window.TelegramWebviewProxy` + UA, paired with `!detectStandalone()`); any WRITE opens `InAppPromptModal`. Funds floor = `FundAddress` hides the deposit address until `backedUp`. `page.tsx` reverted to static/ISR; `InAppBrowserSplash` + `InAppStandaloneGuard` DELETED. See DECISIONS.md "In-app browsers … read-only live feed". |
 | 3a — Welcome gate + identity flow | ✅ DONE | Components shipped: `useStandaloneMode`, `useInstallPlatform`, `InstallContext`, `InstallPitch`, `HomeScreenWelcomeGate`, `IosStorageToast`. Commit `111c0e2` is the landing point. |
 | 3b — Notifications | ⏸ NOT STARTED | Blocked behind Bucket 4 (`publishPayout()` helper). No service worker exists. |
-| 4 — Server resilience | ⏸ NOT STARTED | No `/api/broadcast` proxy. No `publishPayout()` helper. `tx.broadcast()` still direct. |
-| 5 — Deploy + observability | ⏸ NOT STARTED | Owner hasn't deployed. Railway-prep config exists (Dockerfile, `.env.example` env-var DB path). |
+| 4 — Server resilience | ⏸ OPEN | No `/api/broadcast` proxy. No `publishPayout()` helper. `tx.broadcast()` still direct. (The send ledger, live 2026-12-16, covers most of the reliability goal; the broadcaster-switch work is in ROADMAP "Next up".) |
+| 5 — Deploy + observability | ✅ DONE (2026-08-11/12) | Live on Railway at opencook.fun; `/api/health` watched by UptimeRobot. |
 
 **Decisions promoted to DECISIONS.md 2026-06-01** as part of partial-promotion checkpoint: D4 ordering flow, D5 welcome-gate copy discipline, D6 SW scope discipline, Status #4 first-earning wiring, Status #6 notification copy, Status #10 install pitch dismissal calibration, Status #12 iOS ITP sequencing, C4 standalone-mode detection, C5 SW + Next.js 16 integration. The original sections in this file remain for working context but the binding decisions live in DECISIONS.md.
 

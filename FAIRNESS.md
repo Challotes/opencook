@@ -2,7 +2,7 @@
 
 > How contributions are measured and revenue is distributed. This is a **starting point** — a working demo of agentic fairness, not a final system. As the platform evolves and real value contributions emerge (code, design, community building), this model will likely be replaced with something far more sophisticated. The point is to prove the concept works, learn from real usage, and iterate.
 >
-> Last updated: 2026-08-01
+> Last updated: 2026-12-17
 
 ## The Core Idea
 
@@ -137,7 +137,7 @@ This makes every split publicly verifiable on-chain. Anyone can look up the tran
 
 ## Scaling
 
-Paid boot at 10,000 sats, actual fee rate 100 sat/kb, no minimum-payout threshold (split.ts:49 pays any share > 0):
+Paid boot at 10,000 sats, actual fee rate 110 sat/kB since 2026-08-10 (the fee column below was worked out at 100, so real fees are about 10% higher), no minimum-payout threshold (split.ts:49 pays any share > 0):
 
 | Contributors | Per-user share (if equal) | Outputs per tx | Tx fee @ 100 sat/kb |
 |---|---|---|---|
@@ -227,14 +227,14 @@ The current model is deliberately simple so we can prove the mechanism works (pa
 
 We could have submitted patents for some or all of these innovations. We didn't. We put them on-chain and gave them to everyone.
 
-By publishing on-chain, we didn't just open source the code — we created prior art that blocks future patents on these ideas. Nobody can lock this up now. Not big tech, not patent trolls, not competitors. The Agentic Fairness Protocol, the contribution scoring, the trustless split payments, the zero-friction identity with on-chain key migration (the migration mechanism was later removed in favour of encrypt-in-place — retained as prior art, see below) — it's all public, timestamped, and permanently verifiable on BSV.
+By publishing on-chain, we didn't just open source the code — we published dated prior art for these designs, which makes them much harder for anyone to patent later. The Agentic Fairness Protocol, the contribution scoring, the trustless split payments, the zero-friction identity with on-chain key migration (the migration mechanism was later removed in favour of encrypt-in-place — retained as prior art, see below) — it's all public, timestamped, and permanently verifiable on BSV.
 
 Independent prior art research (2026-04-02) confirmed:
 - **The Agentic Fairness Protocol (AFP) is genuinely novel.** No prior art exists for on-chain project lineage + cascading royalties to weighted contributor pools + fork-triggered obligation.
 - **The Agentic Fairness system is partially novel.** Nobody combines AI-governed parameter tuning + sqrt×decay scoring + automatic real-money atomic multi-output splits from live revenue.
 - **Zero-friction identity with on-chain key migration and contribution-history chain resolution** is partially novel — contribution history following key rotations via OP_RETURN chain resolution was built, shipped, and operated on BSV mainnet. *This mechanism was subsequently removed at launch (2026-06-14) in favour of encrypt-in-place (simpler UX, no key rotation, no on-chain migration records needed).* The on-chain migration records and the chain-resolver code remain recoverable in git history. This entry is retained as a timestamped prior-art record: the design was publicly implemented and verifiable on-chain before removal, which is sufficient for defensive publication purposes regardless of the current code state.
 
-When we build this out together — faster, forked, iterated — the community stays in control. Ideas that are built upon openly stay so far in front that patents become irrelevant. We are the innovation. It is YOUR data, and you can prove it.
+When we build this out together — faster, forked, iterated — the community stays in control. Ideas that are built upon openly stay so far in front that patents become irrelevant. We are the innovation. Your contributions are on-chain, and you can prove them.
 
 Do you get it, anon?
 

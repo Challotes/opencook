@@ -79,7 +79,7 @@ The operator's moderation is limited and best-effort. Specifically:
 
 The Service supports peer-to-peer micro-payments ("boosts" or "boots").
 
-- **The transaction is the payment.** A boost is a BSV blockchain transaction built and broadcast **client-side, in your browser**. Value moves directly between participants on-chain.
+- **The transaction is the payment.** A paid boost is a BSV blockchain transaction built and broadcast **client-side, in your browser**. Value moves directly between participants on-chain. A free boost is paid for by the operator: it is built and broadcast from an operator-funded server wallet, and your funds are not used.
 - **The operator never holds, controls, or has custody of your funds.** The operator does not act as an intermediary, escrow, or wallet provider for boost funds.
 - **No refunds. On-chain transactions are irreversible.** Once broadcast, a boost cannot be reversed, cancelled, or refunded by anyone.
 - **Boosts are not investments.** A boost is a payment, not a security, share, or investment. There is no expectation of profit, return, dividend, or appreciation, and none is offered or implied.

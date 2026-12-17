@@ -5,8 +5,7 @@
 > ROADMAP.md / `.env.example`); it's a do-list for deploy day. **`git rm` this at
 > launch-close** (same lifecycle as LAUNCH_PLAN.md). Work it top to bottom at Phase 9.
 >
-> Build status: Phases 1–7 COMPLETE. Phase 8 (cross-device QA) done. Remaining: 9 (deploy).
-> This list is executed during 8–9.
+> Build status: Phases 1–9 done. The site is LIVE (quiet launch, 2026-08-11/12). What's left here is the go-public items and the operator runbook sections.
 
 ## 0. Deployment approach — Railway, SINGLE-DOMAIN quiet launch
 
@@ -24,6 +23,8 @@
 > flip); there is **no service worker**, so no stale-cache risk on the real origin. Real test-safety
 > comes from deploying with **no server key first**, not from a subdomain. See SESSION_LOG 2026-08-09.
 
+> **Status 2026-12-17:** Stages 1–3 are done in practice. The site is live on opencook.fun with a dedicated, funded server wallet, and noindex was checked live. Boxes below are ticked only where that was confirmed. Still genuinely open: confirming `LAUNCH_TS`, the legal-minimum `[TODO]`s, and `CONTENT_DENYLIST` (deferred to Stage 4).
+
 ### Stage 1 — Throwaway shakeout (zero risk — learn Railway with nothing real at stake)
 Goal: prove the deploy MECHANICS with no real domain, no funded key, a junk DB. Throw it away after.
 - [ ] Create a Railway account + connect the GitHub repo to a NEW project (uses `railway.toml`/`Dockerfile`).
@@ -37,16 +38,16 @@ Goal: prove the deploy MECHANICS with no real domain, no funded key, a junk DB. 
 ### Stage 2 — Code prep for the real deploy (in the repo, before going live)
 - [x] **Env-driven noindex** (DONE 2026-08-10) — search-indexing is OFF by default; `src/app/robots.ts` + the `robots` meta in `layout.tsx` both gate on `ALLOW_INDEXING`. Keeps a rough `opencook.fun` out of Google during the quiet phase. Reverse at **Stage 4** by setting `ALLOW_INDEXING=true`. **No Basic-Auth password gate** — deliberately skipped for a small trusted quiet launch (the browser popup adds real friction; the wallet is already bounded by the per-IP/daily-spend caps, and `CONTENT_DENYLIST` guards the permanent chain). See DECISIONS "Quiet launch: noindex, no password gate".
 - [x] **Fee-rate bump** (DONE 2026-08-10) — all three `SatoshisPerKilobyte(100)` → `110` (`wallet.ts` server paths + `client-boot.ts` ×2), fixing the 1-sat ARC error-465 rejection seen during genesis seeding. BSV-agent-verified; build + 161 unit tests green.
-- [ ] **Dedicated server key** — generate a FRESH BSV key (never a personal wallet; see §1 `BSV_SERVER_WIF`). Owner runs the key op in their own terminal; the WIF never goes in a committed file.
-- [ ] Commit + push. *(noindex + fee bump already committed.)*
+- [x] **Dedicated server key** (DONE 2026-08-11) — generate a FRESH BSV key (never a personal wallet; see §1 `BSV_SERVER_WIF`). Owner runs the key op in their own terminal; the WIF never goes in a committed file.
+- [x] Commit + push. *(noindex + fee bump already committed.)*
 
 ### Stage 3 — Real gated quiet launch on `opencook.fun`
-- [ ] Connect the repo to the real Railway project; add the **Volume** at `/data`; `DATABASE_PATH=/data/local.db`.
+- [x] Connect the repo to the real Railway project; add the **Volume** at `/data`; `DATABASE_PATH=/data/local.db`.
 - [x] **Genesis DB** — ships automatically via the committed `seed/genesis.db` + copy-on-first-boot (`scripts/seed-if-empty.mjs`); no manual upload. Just confirm the feed shows ~2,006 posts after the deploy (see §2).
 - [ ] Set ALL env vars from §1 — the **dedicated** `BSV_SERVER_WIF`, `LAUNCH_TS` (UTC!), `CONTENT_DENYLIST`, `ANTHROPIC_API_KEY`, `GROQ_API_KEY`, `HEALTH_TOKEN`, `DATABASE_PATH`. **Leave `ALLOW_INDEXING` UNSET** (noindex stays on during the quiet phase). Leave `BSV_WALLET_SPEND_DISABLED` unset; don't set `PORT`.
-- [ ] **Fund the (dedicated) server wallet** (§2).
+- [x] **Fund the (dedicated) server wallet** (§2) — DONE 2026-08-11 (~0.99 BSV).
 - [x] **Point `opencook.fun` (+ `www`)** — DONE 2026-08-12. At the registrar: `www` CNAME → the Railway-provided target + Railway's verify TXT record → Railway verified the domain + auto-provisioned Let's Encrypt SSL. Bare `opencook.fun` → registrar Domain Forwarding (301, forward-only, NO masking) → `https://www.opencook.fun` (works http + https). Both serving the genesis feed. *(Exact record values live in the registrar/Railway dashboards, not here.)*
-- [ ] Confirm **noindex is active**: `GET https://opencook.fun/robots.txt` shows `Disallow: /` (indexing blocked until Stage 4).
+- [x] Confirm **noindex is active** (checked live 2026-12-17): `GET https://opencook.fun/robots.txt` shows `Disallow: /` (indexing blocked until Stage 4).
 - [x] **UptimeRobot** — DONE 2026-08-12. Monitoring `/api/health` on the live domain (5-min HTTP), alerts to a dedicated project ops email (verified). No `HEALTH_TOKEN` yet → `/api/health` is public (exposes the wallet balance figure, not the address; optional hardening: set `HEALTH_TOKEN` + append `?token=` before public).
 - [ ] **Legal minimum** *(practical risk framing, NOT legal advice)*: `CONTENT_DENYLIST` **DEFERRED to go-public by decision 2026-08-11** (quiet launch = small trusted group, which is the mitigation — see §1); fill the cheap `[TODO]`s — **contact email + effective date** (⚠️ operator's real legal name goes in the DEPLOYED copy ONLY — never the repo, Hard Rule #6); confirm the **PermanenceGate** fires before the first post.
 - [ ] Invite the trusted group to the real URL (unadvertised — no password gate). Their accounts persist here forever — no migration.
@@ -113,11 +114,11 @@ Goal: prove the deploy MECHANICS with no real domain, no funded key, a junk DB. 
 
 ## 6. Pre-launch gap-audit findings (2026-06-30 — 4-agent sweep: deploy / legal / security / code)
 
-> Build + 156 unit + 38 integration tests + 0 lint all green; **no broken code**. These are config / content / legal / deploy-correctness gaps the earlier sections didn't capture. ALPHA = before sharing the alpha link; PUBLIC = before opening to everyone / real funds.
+> (At the time: build + 156 unit + 38 integration tests + 0 lint all green; today 535 unit + 113 integration.) **no broken code**. These are config / content / legal / deploy-correctness gaps the earlier sections didn't capture. ALPHA = before sharing the alpha link; PUBLIC = before opening to everyone / real funds.
 
 ### New ALPHA items (beyond §1–§5)
-- [ ] **Switch `railway.toml` builder to `dockerfile`** — the Dockerfile pins Node 20 + installs `python3 make g++` for `better-sqlite3`'s native compile; nixpacks may pick Node 22 and fail. Then watch the first build succeed.
-- [ ] **Change `railway.toml` `healthcheckPath` from `/` → `/api/health`** — the root page hits the DB on boot; if the volume isn't mounted yet, `/` 500s into a restart loop.
+- [x] ~~**Switch `railway.toml` builder to `dockerfile`**~~ — n/a: Railway already builds from the Dockerfile (the `[build]` nixpacks line is ignored; see SESSION_LOG 2026-08-11).
+- [x] ~~**Change `railway.toml` `healthcheckPath` from `/` → `/api/health`**~~ — not done on purpose: `/api/health` returns 503 on any critical alarm, which would make Railway restart a working server. It stays `/`; check `/api/health` by hand after each deploy (and UptimeRobot watches it).
 - [ ] **Confirm the Railway Volume is actually attached at `/data` in the dashboard** (the `[deploy.volumes]` TOML alone may not wire it on current Railway).
 - [ ] **Raise `serverLowBalanceAlertSats`** from ~10k → ~50k sats before funding (10k ≈ ~7 free boosts of runway).
 - [ ] After funding, **watch `/api/health` for `wallet.balanceSats > 0` + `low:false`**.
@@ -127,7 +128,7 @@ Goal: prove the deploy MECHANICS with no real domain, no funded key, a junk DB. 
 ### New PUBLIC items (before opening to everyone / real funds)
 - [ ] **Confirm Railway runs exactly ONE instance** (or move the spend-ceiling + rate-limiter to Redis) — the caps are in-memory per-instance, so N instances = N× the $0.20/day ceiling + split rate-limit buckets.
 - [ ] **Build an instant runtime kill-switch toggle** (DB/Redis-backed) — `BSV_WALLET_SPEND_DISABLED` needs a redeploy to take effect = minutes of exposure during a live wallet drain.
-- [ ] **OG image (1200×630) + `metadataBase` + `og:url`** in `layout.tsx` — shared links are blank cards otherwise (matters for a share-driven launch).
+- [x] **OG image (1200×630) + `metadataBase` + `og:url`** in `layout.tsx` — DONE 2026-12-17 (share card step 1). Still open: step 2, letting preview bots past `robots.ts` (see ROADMAP "Next up").
 - [ ] **Error monitoring** (Sentry, or a Railway → Logtail/BetterStack log drain) — `console.error` into 7-day Railway logs is the only signal today.
 - [ ] **Off-Railway DB backup — set up early (before real users/earnings accrue).** *(Parked 2026-08-11 — not launch-day-blocking, but do it soon after.)* The Railway volume `/data/local.db` is the only *convenient* copy of live data (new posts + earnings + bootboard). Genesis is safe regardless (repo `seed/genesis.db` + on-chain + volume), and **every post's content is permanently on-chain** (ultimate backstop) — but rebuilding the working DB from a chain scan is a recovery *project*, not a click. So schedule a simple periodic copy of `/data/local.db` → R2 / S3 / Backblaze (Railway cron or a GitHub Action). ~30 min. NOTE: the genesis seed is copy-if-empty, so restoring a backup = drop the file on the volume and redeploy (the seed won't overwrite a DB that has posts).
 - [ ] **Broadcast-proxy / ARC failover** (`/api/broadcast`, Phase 6.5) — a single ARC provider is a SPOF that halts ALL boosts (free + paid) during an outage.
@@ -139,11 +140,13 @@ Goal: prove the deploy MECHANICS with no real domain, no funded key, a junk DB. 
 - [ ] Branded `not-found.tsx` (404 is Next's default page now).
 - [ ] Remove the 7 left-in `console.log`s in `src/services/bsv/client-boot.ts`.
 - [ ] `wallet.ts` invalid-WIF handler: log `e.message` only (avoid echoing key material on misconfig).
-- [ ] Reconcile SECURITY_AUDIT.md (H3 effectively resolved). Tracked debt: PBKDF2 100k→600k, CSP nonce, authenticated financial reads.
+- [ ] Reconcile SECURITY_AUDIT.md (H3 effectively resolved). Tracked debt: PBKDF2 600k (R1 read-both LIVE 2026-12-16; R2 write pending), CSP nonce, authenticated financial reads.
 
 ## Server send ledger (Batch C) — deploy steps + operator runbook
 
-> Branch `feat/server-send-ledger`. The server wallet (free boosts + post logging) now writes every signed payment to the `server_sends` table BEFORE broadcasting it and re-sends the SAME tx until it lands. DECISIONS "Server wallet adopts the send ledger (Batch C)".
+> **LIVE since 2026-12-16** (two audit rounds; deployed and phone-tested). The before/after boxes below were not re-ticked one by one. Keep them as the procedure for any future deploy that changes the server wallet. The runbook further down is the permanent part.
+>
+> The server wallet (free boosts + post logging) now writes every signed payment to the `server_sends` table BEFORE broadcasting it and re-sends the SAME tx until it lands. DECISIONS "Server wallet adopts the send ledger (Batch C)".
 
 **Before the push**
 - [ ] Railway volume backup (the table is additive, but back up anyway).
@@ -151,7 +154,7 @@ Goal: prove the deploy MECHANICS with no real domain, no funded key, a junk DB. 
 - [ ] The server address holds **at least 3 (ideally 5) separate confirmed coins** — send the top-up as several outputs. While the newest tx is held, the coin it spends is reserved; spare coins keep free boosts and posts flowing (otherwise free boosts route to paid and posts queue until it clears).
 
 **After the deploy**
-- [ ] `/api/health` has a `sends` block, all zeros; `ok` unchanged; `wallet.spendableSats` is present.
+- [ ] `/api/health` has a `sends` block, all zeros; `ok` unchanged; `wallet.spendableSats` is present. (Since 2026-12-16 it also has an informational `arcStatus` block, which never raises an issue.)
 - [ ] Post one message → chain icon appears; the explorer shows ONE record (with `cid` + `ts`).
 - [ ] Post three messages within ~10 s → all three anchor within a couple of minutes, exactly one record each.
 - [ ] Free boost from a fresh identity → Bootboard updates, free boosts remaining drops by exactly 1.

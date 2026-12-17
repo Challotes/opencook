@@ -6,7 +6,7 @@
 ## CRITICAL (9 findings — must fix before real users)
 
 ### C1: CSP allows unsafe-inline + unsafe-eval — PARTIALLY FIXED
-**File:** next.config.ts line 37
+**File:** next.config.ts (`script-src`)
 **Risk:** XSS = instant key theft. Any injected script reads localStorage WIF.
 **Fix:** Removed unsafe-eval. unsafe-inline remains (needed for Next.js). Nonce-based CSP is the full fix (future).
 **Update 2026-12-16:** `'unsafe-eval'` is now allowed in `script-src` in DEVELOPMENT ONLY (React's dev build calls `eval()`; without it `next dev` throws on every page load). The gate is the strict `process.env.NODE_ENV === "development"` in `next.config.ts` (fail-closed: `test`/unset/`production` all get no eval). `src/lib/next-config.test.ts` asserts the production policy is byte-identical to the previously shipped string and that no other `NODE_ENV` value yields `unsafe-eval`. Production posture is unchanged.
@@ -111,9 +111,9 @@
 
 **BUG-9 (Critical) — FIXED:** `isIdentityEncrypted()` always returned false. Checked raw JSON string for "enc:" prefix but stored value is JSON wrapper. Every encrypted identity guard was broken — unlock prompt never appeared, stale key generated after upgrade. Fixed by JSON-parsing and checking .encrypted field.
 
-## MEDIUM (8 findings — before public launch)
+## MEDIUM (9 findings — before public launch)
 
-- M1: PBKDF2 at 100k iterations (increase to 600k). **IN PROGRESS (2026-12-16):** R1 (read-both) is built. The app and recovery file read the new `enc2:` 600k format, but every write is still 100k until R2 ships, 2–4 weeks after R1 is live. Existing users stay at 100k until they change their passphrase (no upgrade-on-unlock). See DECISIONS "PBKDF2 600k: read-both R1, then write R2".
+- M1: PBKDF2 at 100k iterations (increase to 600k). **IN PROGRESS:** R1 (read-both) is LIVE (2026-12-16). The app and recovery file read the new `enc2:` 600k format, but every write is still 100k until R2 ships, 2–4 weeks after R1 is live. Existing users stay at 100k until they change their passphrase (no upgrade-on-unlock). See DECISIONS "PBKDF2 600k: read-both R1, then write R2".
 - M2: Backup file contains plaintext WIF — PARTIAL. Protected users: WIF is AES-256-GCM encrypted in the recovery file (passphrase required to decrypt). Unprotected users: the "Show recovery key" / "Save recovery file" paths still expose plaintext WIF. **Note (2026-06-14):** the combined-file rotation path that encrypted the prior key under the new passphrase has been removed (rotation no longer exists). The plaintext exposure surface is unchanged from before Stage 7.
 - M3: Migration signature has no timestamp validation — SUPERSEDED (2026-06-14). `migrateIdentity` and the `migrations` table removed with key rotation.
 - M4: Rate limiter is in-memory, resets on restart
@@ -121,6 +121,8 @@
 - M6: WIF reveal has no auto-hide timeout. **Partial mitigation (2026-05-01, Stage 8 C6):** the Show-recovery-key panel now requires an explicit `[Reveal key]` click to expose the WIF (no longer revealed by default), and shows a red warning above the masked key (*"Anyone with this key owns your account and any funds in it. Never share it."*). Replaces the previous always-visible-until-Hide pattern. Auto-hide timer still TODO.
 - M7: /api/boot-shares triggers full weight calc with no cache — FIXED (30s TTL cache added)
 - M8: Posts during upgrade window may be unsigned — SUPERSEDED (2026-06-14): encrypt-in-place is a single atomic write, so there is no "upgrade window"; `createPost`'s mandatory signature check means posts are always signed.
+- M9 (F1, logged 2026-12-16): ARC "2xx = live" — the SDK maps any HTTP 2xx from ARC to success, including weak statuses like STORED, and `classifyBroadcast` treats every success as live, so a payment could be recorded (and its change spent) before the network has seen it. **OPEN.** Evidence step LIVE 2026-12-16: log-only counters in `/api/health` `arcStatus`. Fix pending, decided from those counts (ROADMAP "Next up").
+- Dependencies (2026-12-16): Next.js 16.1.6 → 16.5.2 (exact pin) cleared about 45 framework advisories, 2 of them critical; `npm audit` is 0 for the whole tree. See DECISIONS "Next.js pinned exactly at 16.5.2".
 
 ## LOW (6 findings — track as debt)
 

@@ -4,7 +4,7 @@
 
 ## Handle System
 
-Current anonymous names (`anon_XXXX` with 4 random chars) hit 1% collision at just 184 users. Before launch, this needs solving.
+Current anonymous names (`anon_XXXX` with 4 random chars) hit 1% collision at just 184 users. The site is live, so this needs solving as users grow.
 
 **Proposed design:** Server-assigned sequential handles.
 - First 36 users: `anon_a` through `anon_9` (1 char)

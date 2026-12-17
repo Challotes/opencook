@@ -2,6 +2,26 @@
 
 > Short summaries of each working session. AI agents: add an entry before ending any significant session.
 
+## 2026-12-17 — Deploy record + full docs check
+
+- **Category:** docs (deploy record, doc accuracy, public wording).
+- **Deployed to Railway on 2026-12-16/17.** Each branch entry below says "Not pushed" because it was written before its deploy. For each deploy, the Railway status was success and `/api/health` was ok; the owner phone-tested where a check was listed.
+  1. `c679aa8`: boot-confirm booter-funded check (C3b); retap guard removed.
+  2. `6dc2841`: PBKDF2 R1 (read-both).
+  3. `748ae6d`: stale-page refresh + new-version bar.
+  4. `5f8fa72`: Next 16.5.2 + `npm audit` 0 + dev-only `unsafe-eval` (the `npm ci` change held back).
+  5. `9362fe1`: log-only ARC status counters (`/api/health` `arcStatus`).
+  6. `ac80e9b`: share card step 1. No volume backup was taken for this one, per the new backup rule.
+- **Earlier work, all LIVE:** the browser send ledger, Phase 0, Batch C, the health and build fixes, and the August on-chain content-id (cid/post_cid confirmed on-chain 2026-12-16).
+- **Railway builds from the Dockerfile**: the `[build]` nixpacks line in `railway.toml` is ignored (see 2026-08-11). The 2026-12-15 entry's "nixpacks per `railway.toml`" was wrong.
+- **Docs check (two read-only agents, owner-approved fixes, each change shown to the owner):**
+  - **Out-of-date status fixed:** "not pushed" or "on a branch" for live work in ROADMAP, DECISIONS and SECURITY_AUDIT; key-rotation entries marked superseded; the cid formula matched to the code; a pointer from the old broadcaster entry to the new one; the noindex side effect on link previews.
+  - **New entries:** an exact-pin DECISIONS entry; SECURITY_AUDIT M9 (F1) and a dependency note; CLAUDE.md entries for `arc-status-stats.ts` and `next-config.test.ts`.
+  - **Checklists:** LAUNCH_CHECKLIST (live status, Stages 1–3 ticked only where confirmed, two Railway to-dos that contradict the real build marked n/a, test counts, share card step 1 done, PBKDF2 R1 live, the Batch C section marked live) and LAUNCH_PLAN (Buckets 4 and 5 status).
+  - **Other facts:** FAIRNESS fee rate is now 110 sat/kB; DIRECTION lists 4 fairness phases, matching FAIRNESS; FUTURE's "before launch" wording; a live-site link in the README.
+  - **Public wording:** the privacy policy now lists Groq (mic audio); the Terms now say free boosts come from the operator's server wallet; DIRECTION, README and FAIRNESS no longer imply earnings promises or patent guarantees (the owner kept the "Yeah, we pump. We pump real value." heading as humour); the README's key-rotation and free-boost lines are corrected.
+- **Deliberately not changed (owner's choice):** unbuilt ideas named in public files (FUTURE, ROADMAP, ACCOUNT_PLAN, LAUNCH_CHECKLIST, SESSION_LOG), and the device names in QA_CHECKLIST. LAUNCH_CHECKLIST, LAUNCH_PLAN and QA_CHECKLIST are not ready to retire: the go-public items are still open, and the runbook sections need a permanent home first.
+
 ## 2026-12-17 — Share card, step 1 (branch `feat/share-card`)
 
 - **Owner wording + audit (SHIP):** description is now "A peer-to-many contribution economy. Share an idea. Build on others. The chain is the record." (no earnings promise; old text said "boot" and "earn value"). `/terms` and `/privacy` get their own og url/title/description (with site name and card image) so a shared legal link does not unfurl as the homepage. Font sha256 prefixes recorded in CLAUDE.md.
