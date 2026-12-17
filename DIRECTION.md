@@ -125,9 +125,9 @@ The person who spawns a project becomes the project owner. They can:
 
 ### Yeah, we pump. We pump real value.
 
-There's no OpenCook token. No presale. No "buy our coin." The value IS the contribution. Credit comes from doing, not from speculating.
+There's no OpenCook token today and no presale. The value starts with the contribution: credit comes from doing.
 
-If a project owner wants to issue their own token on their spawned project — loyalty points, governance tokens, whatever — that's their choice. But the base layer is always: real work, recorded on-chain. When boosts split, they split in BSV, not in a token.
+Tokens are welcome. A project owner can issue their own on their spawned project — loyalty points, governance tokens, whatever — that's their choice, and the door stays open at the platform level too. Whatever sits on top, the base layer is real work, recorded on-chain. Boosts split in BSV today.
 
 You can sit on the platform and talk. You can share ideas. You can contribute code. You can just have vibes. It's all signal. The system tracks what matters.
 
@@ -148,7 +148,7 @@ OpenCook combines elements that exist separately elsewhere, but nobody has put t
 | Platform | What they tried | Why it failed | OpenCook's response |
 |----------|----------------|---------------|-------------------|
 | **Steemit/Hive** | Community-rewarded on-chain posts | Whale-dominated voting, inflationary tokens, reward farming | AI-adjudicated fairness, real revenue not inflation, no stake-weighted politics |
-| **SourceCred** | Algorithmic contribution scoring | Synthetic tokens not real money, organization dissolved | Real BSV micropayments, sustainable revenue from boot fees |
+| **SourceCred** | Algorithmic contribution scoring | Its "Grain" had no outside revenue behind it, organization dissolved | Real BSV micropayments, sustainable revenue from boot fees |
 | **Coordinape** | Peer-based contribution allocation | Subjective, political, doesn't scale | AI removes human politics from distribution |
 | **Twetch** | BSV on-chain social with micropayments | Required wallet upfront, killed onboarding | 2-click onboarding, identity generated silently |
 | **Friend.tech/DeSo** | Social tokens, speculation on creators | Pure speculation, no intrinsic value, bubbles pop | Rewards actual contribution, not speculation |
