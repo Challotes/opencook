@@ -40,14 +40,14 @@ export const metadata: Metadata = {
   metadataBase: new URL("https://www.opencook.fun"),
   title: "OpenCook — A platform that builds itself",
   description:
-    "Post ideas, boot the best ones to the top, earn value through contribution. Agentic fairness on BSV.",
+    "A peer-to-many contribution economy. Share an idea. Build on others. The chain is the record.",
   openGraph: {
     type: "website",
     url: "/",
     siteName: "OpenCook",
     title: "OpenCook — A platform that builds itself",
     description:
-      "Post ideas, boot the best ones to the top, earn value through contribution. Agentic fairness on BSV.",
+      "A peer-to-many contribution economy. Share an idea. Build on others. The chain is the record.",
   },
   twitter: { card: "summary_large_image" },
   manifest: "/manifest.json",

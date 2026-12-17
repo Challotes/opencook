@@ -6,6 +6,15 @@ import { cleanLegalMarkdown } from "@/lib/legal-doc";
 export const metadata = {
   title: "Terms of Service — OpenCook",
   description: "OpenCook Terms of Service (draft).",
+  // Own og:url/title, so a shared link to this page does not unfurl as the homepage.
+  openGraph: {
+    type: "website",
+    siteName: "OpenCook",
+    images: ["/opengraph-image"],
+    url: "/terms",
+    title: "Terms of Service — OpenCook",
+    description: "OpenCook Terms of Service (draft).",
+  },
 };
 
 // Static: the legal/*.md is read at build time and baked into the page, so the

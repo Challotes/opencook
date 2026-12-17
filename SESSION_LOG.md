@@ -4,6 +4,7 @@
 
 ## 2026-12-17 — Share card, step 1 (branch `feat/share-card`)
 
+- **Owner wording + audit (SHIP):** description is now "A peer-to-many contribution economy. Share an idea. Build on others. The chain is the record." (no earnings promise; old text said "boot" and "earn value"). `/terms` and `/privacy` get their own og url/title/description (with site name and card image) so a shared legal link does not unfurl as the homepage. Font sha256 prefixes recorded in CLAUDE.md.
 - **Category:** feature (link preview). Built in the safe clone, dummy env. **Not pushed.** `robots.ts` untouched.
 - **Files:** new `src/app/opengraph-image.tsx` (static `ImageResponse`), `src/app/og/` (4 Geist TTFs + `OFL.txt`), `src/app/layout.tsx` (`metadataBase`, og url/siteName/type, `twitter.card`). Title/description text unchanged.
 - **Checked:** unit 535, integration 113, lint, tsc clean; build with a non-existent `DATABASE_PATH` stays in-memory and `/opengraph-image` is static; served meta tags are absolute `https://www.opencook.fun/...`; PNG about 32 KB.
