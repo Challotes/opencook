@@ -32,6 +32,13 @@
   - New `src/lib/broadcaster-outcome.ts` + tests (real captures, plus spec/source-derived cases, labelled).
   - Plan reviewed by the auditor and the BSV agent; both found mapping errors, now fixed (PENDING_RETRY never answered; "no network verdict" answered; real status names only).
   - Diff audited (SHIP WITH FIXES: real txids in the fixtures, a txStatus counts only on a 2xx, DECISIONS wording); fixes applied. Step-5 must-handle list recorded. DECISIONS release wording corrected. Unit 612, integration 114, lint, tsc, build.
+- **Broadcaster step 5 (adapter, OFF):**
+  - New `broadcaster-client.ts` (pinned to the BSV Association host, the owner's choice) + `broadcaster-provider.ts` + 20 tests against a scripted fake Broadcaster.
+  - Plan reviewed by the auditor + the BSV agent (Broadcaster source). Fixes built in: no EF → ARC; GET-first with a single POST; a non-final REJECTED never releases; a 466 is followed only when the competitor is seen by several nodes or mined (never our own txid); one re-POST on no-verdict.
+  - Diff audited: SHIP WITH FIXES. Fixed: the own-txid shortcut (it could have recorded a losing tx), and competitor confirmation tightened. Tests added for abort mid-poll, first-GET REJECTED/476/parent-rejected, POST 465, no-verdict + intrinsic, and ledger effects (an unconfirmed conflict keeps ours held and never revives a sibling). The circular sendOnce test was removed.
+  - Unwired: no app importer and not in the browser bundle.
+  - Live check, no money: an already-mined tx went live in ~1.6s; an altered copy was rejected as intrinsic.
+  - Unit 640, integration 114, lint, tsc, build.
 
 ## 2026-12-21 — Safety track item 1: WhatsOnChain read retry
 
