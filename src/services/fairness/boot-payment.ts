@@ -103,5 +103,40 @@ export function buildSplitOutputs(
       });
     }
   }
-  return { outputs, payouts };
+  return { outputs, payouts: mergePayoutRowsByAddress(payouts) };
+}
+
+const TYPE_PRECEDENCE: Record<PayoutRow["payout_type"], number> = {
+  platform: 3,
+  boost_bonus: 2,
+  pool_share: 1,
+};
+
+/**
+ * ONE payout row per address, sats summed: the outputs above are already one
+ * per address, and `payouts` is UNIQUE(txid, recipient_address), so two rows
+ * for one address made the recorder's insert throw (the boost was paid but
+ * never recorded). The row keeps the highest-precedence type (platform >
+ * boost_bonus > pool_share) and that row's recipient_pubkey, the same rule as
+ * the paid-boost recorder (boot-confirm). Order of first appearance is kept.
+ * Pure; also applied when recording, so payments signed before this existed
+ * record too.
+ */
+export function mergePayoutRowsByAddress(rows: readonly PayoutRow[]): PayoutRow[] {
+  const byAddress = new Map<string, PayoutRow>();
+  for (const r of rows) {
+    const prev = byAddress.get(r.recipient_address);
+    if (!prev) {
+      byAddress.set(r.recipient_address, { ...r });
+      continue;
+    }
+    const keepPrev = TYPE_PRECEDENCE[prev.payout_type] >= TYPE_PRECEDENCE[r.payout_type];
+    byAddress.set(r.recipient_address, {
+      recipient_address: r.recipient_address,
+      recipient_pubkey: keepPrev ? prev.recipient_pubkey : r.recipient_pubkey,
+      payout_type: keepPrev ? prev.payout_type : r.payout_type,
+      amount_sats: prev.amount_sats + r.amount_sats,
+    });
+  }
+  return [...byAddress.values()];
 }

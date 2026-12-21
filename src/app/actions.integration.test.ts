@@ -9,7 +9,7 @@
  * real wallet spend or ARC/WoC traffic occurs.
  */
 
-import { PrivateKey } from "@bsv/sdk";
+import { PrivateKey, PublicKey, Signature } from "@bsv/sdk";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
 // ── Module mocks (must be declared before imports that use them) ─────────────
@@ -61,6 +61,7 @@ import { __resetBootAuthForTests } from "@/lib/boot-auth";
 import { freeBootMessage } from "@/lib/boot-message";
 import { db } from "@/lib/db";
 import { dailySpendStatus, FREE_BOOT_COST_SATS } from "@/lib/server-spend-budget";
+import { logPostOnChain } from "@/services/bsv/onchain";
 import { isServerSpendDisabled, sendPayment } from "@/services/bsv/wallet";
 import { executeBoot } from "@/services/fairness/boot-orchestrator";
 import { bootPost, createPost, getPosts } from "./actions";
@@ -119,6 +120,31 @@ describe("createPost — integration", () => {
     expect(saved?.pubkey).toBe(pubkey);
     expect(saved?.signature).toBeTruthy();
     expect(saved?.author_name).toBe("anon_t3st");
+  });
+
+  it("only the standard key spelling is accepted: uppercase / uncompressed variants are refused, nothing stored", async () => {
+    const content = "One key, one spelling";
+    const { fd, key } = await makeSignedFormData(content);
+    const pub = key.toPublicKey();
+    const canonical = pub.toString();
+    for (const variant of [canonical.toUpperCase(), pub.encode(false, "hex") as string]) {
+      // The signature verifies for every spelling — the check must not rely on it.
+      expect(
+        PublicKey.fromString(variant).verify(
+          Array.from(new TextEncoder().encode(content)),
+          Signature.fromDER(fd.get("signature") as string, "hex")
+        )
+      ).toBe(true);
+      fd.set("pubkey", variant);
+      const result = await createPost(fd);
+      expect(result).toMatchObject({ ok: false, reason: "invalid_signature" });
+    }
+    expect(db.prepare("SELECT COUNT(*) AS n FROM posts").get()).toEqual({ n: 0 });
+    expect(logPostOnChain).not.toHaveBeenCalled();
+
+    fd.set("pubkey", canonical);
+    expect((await createPost(fd)).ok).toBe(true);
+    expect(db.prepare("SELECT pubkey FROM posts").all()).toEqual([{ pubkey: canonical }]);
   });
 
   it("invalid_signature: bad signature is rejected before DB write", async () => {

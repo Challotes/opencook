@@ -2,6 +2,7 @@
 
 import { headers } from "next/headers";
 import { type BootAuth, verifyBootAuth } from "@/lib/boot-auth";
+import { isCanonicalPubkey } from "@/lib/canonical-pubkey";
 import { screenContent } from "@/lib/content-filter";
 import { contentId } from "@/lib/content-id";
 import { db } from "@/lib/db";
@@ -71,6 +72,10 @@ export async function createPost(formData: FormData): Promise<CreatePostResult> 
 
   if (typeof pubkey !== "string" || pubkey.trim().length === 0)
     return { ok: false, reason: "missing_pubkey" };
+  // Only ONE spelling of a key may be stored: the post's pubkey is an identity
+  // key (weights, creator bonus, price count, cid). Checked before the rate
+  // limit, which is keyed on it. See lib/canonical-pubkey.ts.
+  if (!isCanonicalPubkey(pubkey)) return { ok: false, reason: "invalid_signature" };
 
   const rl = rateLimit(`createPost:${pubkey}`, { limit: 10, windowMs: 60_000 });
   if (!rl.success) return { ok: false, reason: "rate_limited" };

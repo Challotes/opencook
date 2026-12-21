@@ -15,7 +15,7 @@ import {
   SERVER_FEE_BUFFER_SATS,
   sendPayment,
 } from "@/services/bsv/wallet";
-import { buildSplitOutputs, type PayoutRow } from "./boot-payment";
+import { buildSplitOutputs, mergePayoutRowsByAddress, type PayoutRow } from "./boot-payment";
 import { FAIRNESS_CONFIG } from "./config";
 import { getBootPrice, getBootPriceForUser } from "./pricing";
 import { calculateSplit } from "./split";
@@ -420,7 +420,9 @@ export function recordFreeBoot(
       const ins = db.prepare(
         "INSERT INTO payouts (boot_event_id, recipient_pubkey, recipient_address, amount_sats, payout_type, txid) VALUES (?, ?, ?, ?, ?, ?)"
       );
-      for (const p of meta.payouts) {
+      // One row per address (UNIQUE(txid, recipient_address)); also repairs a
+      // payment signed before buildSplitOutputs merged its rows.
+      for (const p of mergePayoutRowsByAddress(meta.payouts)) {
         ins.run(
           bootEventId,
           p.recipient_pubkey,
