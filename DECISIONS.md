@@ -73,6 +73,12 @@ Raising the passphrase KDF from 100k to 600k PBKDF2-SHA256 iterations ships in *
 - **No upgrade-on-unlock (dropped from the fork).** The fork re-encrypted on unlock by rebuilding the store from a snapshot taken before an `await`, with no compare-and-swap. A restore or passphrase change in another tab during the derive would be overwritten (lost update), and the write's `storage` event signs other tabs out. Consequence: existing users stay at 100k after R2 until they change their passphrase, and files saved before R2 stay 100k. R2 protects new material only. A CAS-guarded upgrade could be an R3.
 - `fileVersion` stays 1. `identity.ts` and CSP are unchanged. The fork's unrelated `next.config.ts` `img-src https:` relaxation was dropped.
 
+## Posts accept only the standard pubkey form; payout rows are one per address (2026-12-21, plan and diff audited)
+
+A post's `pubkey` is an identity key: contributor weights, the creator bonus, the boot-price count and the content id all use it. The SDK accepts several spellings of one key that map to one address, so `createPost` now accepts only the form the client always sends: compressed, lowercase hex (`src/lib/canonical-pubkey.ts`). Anything else is refused as `invalid_signature` before the rate limit. All existing posts were checked and already use this form (2026-12-21), so nothing was migrated. No real client is affected: `signPost` re-derives the key from the WIF every time.
+
+Defence in depth: the server-funded boost's payout rows are merged to ONE row per address (sats summed; type by precedence platform > boost_bonus > pool_share), in `buildSplitOutputs` and again when `recordFreeBoot` writes them. Its on-chain outputs were already one per address, and `payouts` is UNIQUE(txid, recipient_address). The paid-boost recorder (boot-confirm) already worked this way. Grouping weights by address instead of pubkey is a later, separate change.
+
 ## Build installs with `npm ci` (2026-12-21, plan audited)
 
 The Dockerfile installs with `npm ci` instead of `npm install`. The image now gets exactly the versions in `package-lock.json`, the ones we test and audit, and the build fails loudly if `package.json` and the lockfile disagree (so commit both together).

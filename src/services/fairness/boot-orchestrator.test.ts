@@ -334,6 +334,59 @@ describe("recordFreeBoot — one implementation, idempotent, H4", () => {
     });
   });
 
+  it("a payment signed with duplicate-address payout rows (old format) still records: one row, summed", () => {
+    const txid = "f".repeat(64);
+    const ledger = serverLedgerFor(db);
+    ledger.tx(() =>
+      ledger.core.add({
+        txid,
+        rawTx: "00",
+        address: "1Server",
+        inputs: [{ txid: "9".repeat(64), vout: 0 }],
+        kind: "free_boot",
+        postId: 1,
+        actor: booter,
+        meta: JSON.stringify({
+          booterName: "anon_dup",
+          price: 1000,
+          recipients: 2,
+          payouts: [
+            {
+              recipient_pubkey: "pk",
+              recipient_address: "1Same",
+              amount_sats: 300,
+              payout_type: "pool_share",
+            },
+            {
+              recipient_pubkey: "PK",
+              recipient_address: "1Same",
+              amount_sats: 200,
+              payout_type: "pool_share",
+            },
+            {
+              recipient_pubkey: "platform",
+              recipient_address: "1Plat",
+              amount_sats: 50,
+              payout_type: "platform",
+            },
+          ],
+        }),
+        createdAt: Date.now(),
+        state: "live",
+      })
+    );
+    expect(recordFreeBoot(db, txid)).toBe(true);
+    expect(
+      db
+        .prepare("SELECT recipient_address, amount_sats FROM payouts WHERE txid = ? ORDER BY id")
+        .all(txid)
+    ).toEqual([
+      { recipient_address: "1Same", amount_sats: 500 },
+      { recipient_address: "1Plat", amount_sats: 50 },
+    ]);
+    expect(ledger.get(txid)?.state).toBe("confirmed");
+  });
+
   it("idempotent; a no-op unless live", () => {
     liveEntry("e".repeat(64), Date.now());
     expect(recordFreeBoot(db, "e".repeat(64))).toBe(true);

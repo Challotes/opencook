@@ -2,6 +2,19 @@
 
 > Short summaries of each working session. AI agents: add an entry before ending any significant session.
 
+## 2026-12-21 (later) — Broadcaster decision, risk review, standard pubkey form
+
+- **Category:** decisions, a risk review, and a fix on an identity/money-adjacent path.
+- **Broadcaster:** TAAL's legacy ARC is shut down, so the plan was revised to a switch with the BSV Broadcaster ready but off (DECISIONS). Step 1 probes were done with old, already-mined post txs. The step 2 plan was reviewed by two agents and is not built yet.
+- **Whole-repo forward-looking review:** two agents found it, two sceptic agents re-checked it. Most items can wait until going public or until traffic grows. They're kept in the maintainer's notes and get scheduled into the safety track.
+- **Fix: posts accept only the standard pubkey form.**
+  - New `src/lib/canonical-pubkey.ts` + its test; `actions.ts` createPost check.
+  - `boot-payment.ts` `mergePayoutRowsByAddress`, also used in `recordFreeBoot`.
+  - New tests in actions.integration, boot-payment and boot-orchestrator.
+  - Plan audited (APPROVE WITH CHANGES, adopted). Unit 569, integration 114, lint, tsc and build all pass.
+  - Live data was checked first: all posts already use the standard form.
+- **Not pushed.** It needs a Railway backup first, plus the ARC tally, plus a check that no free boost is mid-flight.
+
 ## 2026-12-21 — Safety track item 1: WhatsOnChain read retry
 
 - **Category:** reliability on a money path (server wallet).
