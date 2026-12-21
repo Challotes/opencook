@@ -28,6 +28,7 @@ import { logPostOnChain } from "./onchain";
 import { serverLedgerFor } from "./server-ledger";
 import { __setResolverTimingForTests, resolveServerSends } from "./server-resolver";
 import { __resetWalletForTests, __setWalletTimingForTests, sendPayment } from "./wallet";
+import { __setWocDepsForTests } from "./woc-fetch";
 
 // ── Fixtures ───────────────────────────────────────────────────
 
@@ -106,6 +107,7 @@ const savedEnv = { ...process.env };
 beforeEach(() => {
   process.env.BSV_SERVER_WIF = SERVER.toWif(); // throwaway test key
   delete process.env.BSV_WALLET_SPEND_DISABLED;
+  __setWocDepsForTests({ sleep: async () => {} }); // no real WoC backoff waits
   __resetWalletForTests();
   __setWalletTimingForTests({ orphanRetries: 1, orphanRetryDelayMs: 0, broadcastTimeoutMs: 50 });
   __setResolverTimingForTests({ resendTimeoutMs: 50, baseBackoffMs: 0 });
@@ -119,6 +121,7 @@ beforeEach(() => {
 });
 
 afterEach(() => {
+  __setWocDepsForTests();
   process.env = { ...savedEnv };
   vi.restoreAllMocks();
 });

@@ -36,6 +36,7 @@ import {
   sendPayment,
   walletHoldings,
 } from "./wallet";
+import { __setWocDepsForTests } from "./woc-fetch";
 
 function randomHex32(): string {
   return Array.from(crypto.getRandomValues(new Uint8Array(32)))
@@ -52,6 +53,8 @@ let txHex: Map<string, string>;
 let fetchUrls: string[];
 let wocDown: boolean;
 let onHexFetch: (() => void) | null;
+/** Per-URL-kind queue of statuses to answer BEFORE the normal answer (e.g. [429]). */
+let busy: { unspent: number[]; hex: number[] };
 let ledger: ServerLedger;
 
 function addFunding(sats: number, height = 100): string {
@@ -74,12 +77,16 @@ function installFetch() {
     const url = String(input);
     fetchUrls.push(url);
     if (url.endsWith("/unspent")) {
+      const b = busy.unspent.shift();
+      if (b !== undefined) return new Response("busy", { status: b });
       if (wocDown) return new Response("down", { status: 503 });
       return new Response(JSON.stringify(woc), { status: 200 });
     }
     const hexMatch = url.match(/\/tx\/([0-9a-f]{64})\/hex$/);
     if (hexMatch) {
       onHexFetch?.();
+      const b = busy.hex.shift();
+      if (b !== undefined) return new Response("busy", { status: b });
       const hex = txHex.get(hexMatch[1]);
       return hex ? new Response(hex, { status: 200 }) : new Response("nf", { status: 404 });
     }
@@ -123,11 +130,14 @@ beforeEach(() => {
   fetchUrls = [];
   wocDown = false;
   onHexFetch = null;
+  busy = { unspent: [], hex: [] };
   installFetch();
+  __setWocDepsForTests({ sleep: async () => {} }); // no real backoff waits in tests
   broadcastTx.mockReset();
 });
 
 afterEach(() => {
+  __setWocDepsForTests();
   process.env = { ...savedEnv };
   __setServerLedgerForTests(null);
   for (const d of openDbs.splice(0)) d.close();
@@ -359,6 +369,75 @@ describe("coin selection from the ledger", () => {
     addFunding(10_000, 100);
     addFunding(5_000, 0);
     expect(await getWalletBalances()).toEqual({ totalSats: 15_000, spendableSats: 10_000 });
+  });
+});
+
+describe("WhatsOnChain busy (429 / 5xx): bounded retry on reads only", () => {
+  it("unspent 429 once → retried, the payment goes live", async () => {
+    addFunding(10_000);
+    busy.unspent = [429];
+    broadcastTx.mockResolvedValueOnce(SUCCESS);
+    expect((await sendPayment(req())).status).toBe("live");
+    expect(fetchUrls.filter((u) => u.endsWith("/unspent"))).toHaveLength(2);
+  });
+
+  it("tx-hex 429 once → retried, the payment goes live (was source_unavailable)", async () => {
+    addFunding(10_000);
+    busy.hex = [429];
+    broadcastTx.mockResolvedValueOnce(SUCCESS);
+    expect((await sendPayment(req())).status).toBe("live");
+  });
+
+  it("while retrying, nothing is in the ledger and nothing is broadcast", async () => {
+    addFunding(10_000);
+    busy.hex = [503, 429];
+    const seen: Array<{ entries: number; sends: number }> = [];
+    onHexFetch = () =>
+      seen.push({ entries: ledger.all().length, sends: broadcastTx.mock.calls.length });
+    broadcastTx.mockResolvedValueOnce(SUCCESS);
+    expect((await sendPayment(req())).status).toBe("live");
+    expect(seen).toEqual([
+      { entries: 0, sends: 0 },
+      { entries: 0, sends: 0 },
+      { entries: 0, sends: 0 },
+    ]);
+    expect(broadcastTx).toHaveBeenCalledTimes(1);
+  });
+
+  it("tx-hex busy on every attempt → not_sent source_unavailable after 3 tries, nothing kept", async () => {
+    addFunding(10_000);
+    busy.hex = [429, 429, 429];
+    expect(await sendPayment(req())).toMatchObject({
+      status: "not_sent",
+      reason: "source_unavailable",
+    });
+    expect(fetchUrls.filter((u) => u.endsWith("/hex"))).toHaveLength(3);
+    expect(ledger.all()).toHaveLength(0);
+    expect(broadcastTx).not.toHaveBeenCalled();
+  });
+
+  it("health (strict) still throws after 3 busy answers; non-strict degrades to own change", async () => {
+    addFunding(10_000);
+    busy.unspent = [429, 429, 429];
+    await expect(getWalletBalances()).rejects.toThrow(/unavailable/);
+    expect(fetchUrls.filter((u) => u.endsWith("/unspent"))).toHaveLength(3);
+    busy.unspent = [429, 429, 429];
+    expect(await getBalance()).toBe(0); // no own change → precheck refuses (routes to paid)
+  });
+
+  it("tx-hex returning a different tx than asked for → not used (source_unavailable)", async () => {
+    const id = addFunding(10_000);
+    const other = addFunding(20_000);
+    woc.splice(
+      woc.findIndex((u) => u.tx_hash === other),
+      1
+    );
+    txHex.set(id, txHex.get(other) as string);
+    expect(await sendPayment(req())).toMatchObject({
+      status: "not_sent",
+      reason: "source_unavailable",
+    });
+    expect(broadcastTx).not.toHaveBeenCalled();
   });
 });
 

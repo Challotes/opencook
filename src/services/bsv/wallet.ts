@@ -29,6 +29,7 @@ import { processGlobal } from "@/lib/process-global";
 import { sendWithOrphanResend } from "./send-flow";
 import { outpointKey, type SendEntry } from "./send-ledger";
 import { getServerLedger, type ServerLedger } from "./server-ledger";
+import { wocGetText } from "./woc-fetch";
 
 let _serverKey: PrivateKey | null = null;
 
@@ -103,7 +104,8 @@ export function isServerSpendDisabled(): boolean {
 // wedge every free boot + post-logging site-wide. Read calls abort + fail safe
 // (no money moved). A broadcast timeout is INDETERMINATE: the payment stays in
 // the ledger (held) and is re-sent unchanged, never rebuilt.
-const READ_TIMEOUT_MS = 10_000;
+// WhatsOnChain reads use `wocGetText` (woc-fetch.ts): one 10s budget covering
+// every retry AND the body read.
 
 const _timing = {
   /** Deadline for the first broadcast of a new payment. */
@@ -116,17 +118,6 @@ const _timing = {
 /** Test seam: shrink delays/timeouts so tests don't sleep. */
 export function __setWalletTimingForTests(t: Partial<typeof _timing>): void {
   Object.assign(_timing, t);
-}
-
-/** fetch() with an AbortController deadline — aborts the request on timeout. */
-async function fetchWithTimeout(url: string, ms: number): Promise<Response> {
-  const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), ms);
-  try {
-    return await fetch(url, { signal: controller.signal });
-  } finally {
-    clearTimeout(timer);
-  }
 }
 
 // ── Coins ──────────────────────────────────────────────────
@@ -169,12 +160,12 @@ export class BalanceUnavailableError extends Error {
 }
 
 async function readWocUnspent(address: string): Promise<WocUtxo[]> {
-  const res = await fetchWithTimeout(
+  const res = await wocGetText(
     `https://api.whatsonchain.com/v1/bsv/main/address/${address}/unspent`,
-    READ_TIMEOUT_MS
+    "unspent"
   );
   if (!res.ok) throw new BalanceUnavailableError(`WhatsOnChain HTTP ${res.status}`);
-  const data = (await res.json()) as unknown;
+  const data = JSON.parse(res.text) as unknown;
   // WoC returns null (not []) for an address with no history at all.
   return Array.isArray(data) ? (data as WocUtxo[]) : [];
 }
@@ -331,15 +322,21 @@ export async function getWalletBalances(): Promise<{ totalSats: number; spendabl
 async function getSourceTransaction(utxo: UTXO): Promise<Transaction | null> {
   if (utxo.sourceTransaction) return utxo.sourceTransaction;
   try {
-    const res = await fetchWithTimeout(
+    const res = await wocGetText(
       `https://api.whatsonchain.com/v1/bsv/main/tx/${utxo.tx_hash}/hex`,
-      READ_TIMEOUT_MS
+      "tx-hex"
     );
     if (!res.ok) {
       console.error(`OpenCook wallet: WoC /tx/hex returned ${res.status} for ${utxo.tx_hash}`);
       return null;
     }
-    return Transaction.fromHex(await res.text());
+    const tx = Transaction.fromHex(res.text.trim());
+    // Use only the tx we asked for: its id must match the coin's txid.
+    if (tx.id("hex") !== utxo.tx_hash) {
+      console.error(`OpenCook wallet: WoC /tx/hex returned a different tx for ${utxo.tx_hash}`);
+      return null;
+    }
+    return tx;
   } catch (e) {
     console.error(`OpenCook wallet: getSourceTransaction failed for ${utxo.tx_hash}`, e);
     return null;

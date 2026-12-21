@@ -215,6 +215,14 @@ describe("executeBoot — grant consumed in the ledger-insert transaction (Batch
     expect(sendPayment).not.toHaveBeenCalled();
   });
 
+  it("wallet unreadable (WoC still busy after retries → balance 0) → paid, nothing sent, no grant", async () => {
+    vi.mocked(getBalance).mockResolvedValue(0);
+    const result = await executeBoot(db, 1, booter, "anon_booter");
+    expect(result).toMatchObject({ isFree: false, error: "SERVER_WALLET_LOW" });
+    expect(sendPayment).not.toHaveBeenCalled();
+    expect(grant(db, booter).free_boots_used).toBe(0);
+  });
+
   it("kill-switch → paid, nothing sent, no grant (Build C)", async () => {
     vi.mocked(isServerSpendDisabled).mockReturnValue(true);
     const result = await executeBoot(db, 1, booter, "anon_booter");
