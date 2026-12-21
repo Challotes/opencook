@@ -39,6 +39,12 @@
   - Unwired: no app importer and not in the browser bundle.
   - Live check, no money: an already-mined tx went live in ~1.6s; an altered copy was rejected as intrinsic.
   - Unit 640, integration 114, lint, tsc, build.
+- **Step 5b ("still confirming" notice):**
+  - `client-boot.ts` gains `longUnresolvedBoosts` (read-only).
+  - New `src/lib/stuck-boost-notice.ts` + tests.
+  - `BootContext.tsx` shows the notice once per paid boost unresolved 30+ min, after each resolver pass. It is passive: refs not frozen state, a shared notice timer, an in-memory seen set plus localStorage, marked seen before showing.
+  - Copy (owner-approved): "Your boost is still confirming. You won't be charged twice."
+  - Plan audited (APPROVE WITH CHANGES, adopted). Unit 648, integration 114, lint, tsc, build.
 
 ## 2026-12-21 — Safety track item 1: WhatsOnChain read retry
 

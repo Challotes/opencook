@@ -123,8 +123,9 @@ The link-preview image is drawn in code (`src/app/opengraph-image.tsx`, `ImageRe
 - `activeProvider` still returns ARC for every kind; nothing in the app imports the new modules, and they are not in the browser bundle.
 - Checked live without money: an already-mined post tx came back live (GET 404 → POST → poll) in ~1.6s; an altered copy came back rejected, intrinsic.
 
+**Step 5b is built (2026-12-21):** the browser now tells the booster once ("Your boost is still confirming. You won't be charged twice.") when a paid boost has been unresolved for 30+ minutes. This applies under ARC today too. It is read-only and passive. A boost that silently ends released or unrecorded at 24h still gets no message; that's a later improvement.
+
 **Before any flip:**
-- the browser notice for a long-unresolved paid boost;
 - handling a payment recorded live that later turns REJECTED;
 - step 7 before paid boosts;
 - the wallet and client-boot refusing to store a payment without EF.

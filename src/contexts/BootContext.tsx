@@ -1,7 +1,19 @@
 "use client";
 
 import { createContext, useCallback, useContext, useEffect, useRef, useState } from "react";
-import { hasUnresolvedSends, resolvePendingSends } from "@/services/bsv/client-boot";
+import {
+  nextSeenList,
+  pickUnseenStuckBoosts,
+  readSeenList,
+  STUCK_BOOST_AFTER_MS,
+  STUCK_BOOST_NOTICE,
+  writeSeenList,
+} from "@/lib/stuck-boost-notice";
+import {
+  hasUnresolvedSends,
+  longUnresolvedBoosts,
+  resolvePendingSends,
+} from "@/services/bsv/client-boot";
 
 export type BootStatus = "idle" | "pending" | "sending" | "retrying" | "preparing" | "failed";
 
@@ -58,6 +70,15 @@ export function BootProvider({ children }: { children: React.ReactNode }) {
   // purposes (disabled buttons etc.) but is NOT the source of truth for the
   // lock. See SECURITY_AUDIT.md OBS-N2.
   const bootingPostIdRef = useRef<number | null>(null);
+  // Mirrors `bootError` for code that runs outside render (the resolver effect
+  // has [] deps, so state read there would be frozen at its first value).
+  const bootErrorRef = useRef<string | null>(null);
+  useEffect(() => {
+    bootErrorRef.current = bootError;
+  }, [bootError]);
+  // Long-unresolved boosts already told to the user (in memory, so a storage
+  // failure can never make the notice repeat every tick; plus localStorage).
+  const stuckSeenRef = useRef<Set<string> | null>(null);
 
   const startThrottle = useCallback(() => {
     setThrottled(true);
@@ -135,10 +156,37 @@ export function BootProvider({ children }: { children: React.ReactNode }) {
   // cheap no-op when nothing is unresolved; skipped while the tab is hidden.
   // Needs no identity/key — everything it sends was signed at boost time.
   useEffect(() => {
+    // "Still confirming" notice (step 5b): after a resolver pass, tell the user
+    // ONCE per boost (per device) about a paid boost unresolved for 30+ min.
+    // Passive: it only sets the notice text (never the boot status, lock or
+    // throttle), shares the notice timer, and stays quiet while a boost is in
+    // progress or an error is showing.
+    const checkStuckBoosts = () => {
+      const storage = typeof window !== "undefined" ? window.localStorage : undefined;
+      if (!stuckSeenRef.current) stuckSeenRef.current = new Set(readSeenList(storage));
+      const unseen = pickUnseenStuckBoosts(
+        longUnresolvedBoosts(STUCK_BOOST_AFTER_MS),
+        stuckSeenRef.current
+      );
+      if (unseen.length === 0) return;
+      if (bootingPostIdRef.current !== null || bootErrorRef.current !== null) return;
+      if (typeof document !== "undefined" && document.visibilityState === "hidden") return;
+      // Mark seen BEFORE showing.
+      for (const t of unseen) stuckSeenRef.current.add(t);
+      writeSeenList(storage, nextSeenList(readSeenList(storage), unseen));
+      if (noticeTimerRef.current) clearTimeout(noticeTimerRef.current);
+      setBootNotice(STUCK_BOOST_NOTICE);
+      noticeTimerRef.current = setTimeout(() => {
+        setBootNotice(null);
+        noticeTimerRef.current = null;
+      }, 10_000);
+    };
     const tick = () => {
       if (typeof document !== "undefined" && document.visibilityState === "hidden") return;
       if (!hasUnresolvedSends()) return;
-      void resolvePendingSends();
+      void resolvePendingSends()
+        .then(checkStuckBoosts)
+        .catch(() => {});
     };
     tick();
     const interval = setInterval(tick, RESOLVE_INTERVAL_MS);

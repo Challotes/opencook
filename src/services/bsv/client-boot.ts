@@ -522,6 +522,23 @@ export function hasUnresolvedSendForPost(postId: number): boolean {
   }
 }
 
+/**
+ * Paid boosts (kind "boot") still unresolved — pending, held, or live but not
+ * yet recorded — for at least `olderThanMs` by this device's clock. Read-only
+ * (never prunes or expires); never throws. Drives the "still confirming"
+ * notice (lib/stuck-boost-notice.ts).
+ */
+export function longUnresolvedBoosts(olderThanMs: number, now: number = Date.now()): string[] {
+  try {
+    return getSendLedger()
+      .unresolved()
+      .filter((e) => e.kind === "boot" && now - e.createdAt >= olderThanMs)
+      .map((e) => e.txid);
+  } catch {
+    return [];
+  }
+}
+
 /** Any signed payment still pending / held / awaiting record? (drives the resolver poll) */
 export function hasUnresolvedSends(): boolean {
   try {
