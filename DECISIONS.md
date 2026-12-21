@@ -73,6 +73,19 @@ Raising the passphrase KDF from 100k to 600k PBKDF2-SHA256 iterations ships in *
 - **No upgrade-on-unlock (dropped from the fork).** The fork re-encrypted on unlock by rebuilding the store from a snapshot taken before an `await`, with no compare-and-swap. A restore or passphrase change in another tab during the derive would be overwritten (lost update), and the write's `storage` event signs other tabs out. Consequence: existing users stay at 100k after R2 until they change their passphrase, and files saved before R2 stay 100k. R2 protects new material only. A CAS-guarded upgrade could be an R3.
 - `fileVersion` stays 1. `identity.ts` and CSP are unchanged. The fork's unrelated `next.config.ts` `img-src https:` relaxation was dropped.
 
+## Build installs with `npm ci` (2026-12-21, plan audited)
+
+The Dockerfile installs with `npm ci` instead of `npm install`. The image now gets exactly the versions in `package-lock.json`, the ones we test and audit, and the build fails loudly if `package.json` and the lockfile disagree (so commit both together).
+- **Builder confirmed:** a Railway build log shows "load build definition from Dockerfile". The `railway.toml` `builder = "nixpacks"` / `buildCommand` lines are not used. They're left alone here and tidied as their own step, so this deploy changes one thing.
+- **Checked before shipping:**
+  - package.json and the lock root match;
+  - the lock includes the Linux x64 glibc binaries (Next SWC, Tailwind oxide, lightningcss, sharp);
+  - `npm ci` with npm 10.9 (what node:20-slim ships) and npm 11 installs cleanly without rewriting the lock;
+  - build and tests pass from that install.
+
+  There's no local Linux/Docker, so the Railway build is the real Linux test. A failed build leaves the running deploy in place; rollback is a revert.
+- **Flagged, not done:** Node 20 reached end-of-life in April 2026. Moving the image to a newer Node is a separate runtime change with its own plan.
+
 ## Server wallet: WhatsOnChain read retry (2026-12-21, plan and diff each audited)
 
 The server wallet's two WhatsOnChain reads (the coin list and a coin's source tx) go through `src/services/bsv/woc-fetch.ts` `wocGetText`. Before, one 429 failed the whole payment: a post's on-chain log waited for the sweep, a free boost failed, or health showed `balance_read_failed`.

@@ -10,7 +10,13 @@
 - Plan audited (APPROVE WITH CHANGES, all adopted) and diff audited (SHIP WITH FIXES, both LOW fixes applied). Unit 563, integration 113, lint, tsc and build all pass. Semgrep/CodeQL and the Codex lane were not installed, so the review was manual only.
 - Found the Genesis-button blank-feed bug already fixed; removed it from the safety list.
 - **Deferred:** a shared in-flight `/api/health` snapshot.
-- **Not pushed:** it needs a Railway backup first (money path), plus the ARC tally. Next: safety item 2, `npm ci`.
+- Pushed later the same day as deploy 8 (3330c67), after a Railway backup. Health is OK, and the wallet balance is read through the new path.
+- **Safety item 2, `npm ci`:**
+  - The plan was audited (APPROVE WITH CHANGES).
+  - A build log confirmed Railway uses the Dockerfile, so only the Dockerfile changes and railway.toml waits for its own tidy.
+  - Checked in the safe clone: npm 10.9 and npm 11 `ci`, build, unit 563, integration 113.
+  - Lockfile-must-be-committed note added to CLAUDE.md and CONTRIBUTING.
+  - Flagged: Node 20 is end-of-life.
 
 ## 2026-12-20 — Share card step 2 (preview bots)
 
