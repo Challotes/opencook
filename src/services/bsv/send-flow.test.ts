@@ -153,3 +153,18 @@ describe("sendOnce / networkAnswered", () => {
     expect(r.outcome).toBe("indeterminate");
   });
 });
+
+describe("networkAnswered uses the provider's `answered` flag when present", () => {
+  it("flag wins over the legacy code rule; absent flag falls back to it", () => {
+    const base = { competingTxs: [], description: "" };
+    expect(
+      networkAnswered({ ...base, outcome: "indeterminate", code: "460", answered: false })
+    ).toBe(false);
+    expect(
+      networkAnswered({ ...base, outcome: "indeterminate", code: "500", answered: true })
+    ).toBe(true);
+    expect(networkAnswered({ ...base, outcome: "indeterminate", code: "460" })).toBe(true);
+    expect(networkAnswered({ ...base, outcome: "indeterminate", code: "500" })).toBe(false);
+    expect(networkAnswered({ ...base, outcome: "live", code: "" })).toBe(true);
+  });
+});

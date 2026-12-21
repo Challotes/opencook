@@ -115,7 +115,7 @@ async function resendPass(ledger: ServerLedger, attempted: Set<string>): Promise
       // A `pending` entry found here was sent but its answer never applied
       // (crash mid-send) — that counts as a non-answer (H2).
       if (e.state === "pending" && !e.hadNonAnswer) ledger.update(e.txid, { hadNonAnswer: true });
-      const c = await sendOnce(tx, { timeoutMs: _timing.resendTimeoutMs });
+      const c = await sendOnce(tx, { timeoutMs: _timing.resendTimeoutMs, kind: e.kind });
       recordArcClassified("server_send", c, "resolver_resend"); // LOG-ONLY (F1 evidence)
       sent++;
       const answered = networkAnswered(c);

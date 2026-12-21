@@ -330,3 +330,42 @@ describe("rejection kind (H2) — byte-intrinsic vs time/policy-dependent", () =
     expect(isReleasableRejection(classifyBroadcast({ status: "success" }), false)).toBe(false);
   });
 });
+
+describe("`answered` flag (step 2): identical to networkAnswered's legacy ARC rule", () => {
+  const legacy = (c: { outcome: string; code: string }) =>
+    c.outcome !== "indeterminate" || c.code.trim() === "460" || c.code.trim() === "462";
+  const cases: Array<[string, unknown, boolean]> = [
+    ["live", { status: "success", txid: "", message: "SEEN_ON_NETWORK" }, true],
+    ["already known 257", { status: "error", code: "257", description: "already known" }, true],
+    ["held (orphan)", { status: "error", code: "SEEN_IN_ORPHAN_MEMPOOL" }, true],
+    ["conflict 466", { status: "error", code: "466" }, true],
+    ["rejected 461", { status: "error", code: "461", description: "bad" }, true],
+    ["indeterminate 460", { status: "error", code: "460" }, true],
+    ["indeterminate 462", { status: "error", code: "462" }, true],
+    ["460 with spaces", { status: "error", code: " 460 " }, true],
+    ["indeterminate 500", { status: "error", code: "500", description: "boom" }, false],
+    ["indeterminate 404", { status: "error", code: "404" }, false],
+    ["indeterminate 401", { status: "error", code: "401" }, false],
+    [
+      "460 only in more.status (not `code`)",
+      { status: "error", code: "", more: { status: "460" } },
+      false,
+    ],
+    ["460 only in the description", { status: "error", code: "", description: "460" }, false],
+    [
+      "empty code, 460 in txStatus (code falls back to txStatus)",
+      { status: "error", code: "", txStatus: "460" },
+      true,
+    ],
+    ["empty code, unknown txStatus", { status: "error", code: "", txStatus: "QUEUED" }, false],
+    ["thrown", new Error("fetch failed"), false],
+    ["undefined", undefined, false],
+  ];
+  for (const [name, input, expected] of cases) {
+    it(`${name} → answered ${expected}`, () => {
+      const c = classifyBroadcast(input);
+      expect(c.answered).toBe(expected);
+      expect(c.answered).toBe(legacy(c));
+    });
+  }
+});

@@ -535,6 +535,7 @@ async function sendInner(
   // ── 4. Broadcast (re-sending the SAME tx in place while ARC holds it). ──
   let inPlaceResends = 0; // observability only (arc-status-stats)
   const classified = await sendWithOrphanResend(tx, "OpenCook wallet", {
+    kind: req.kind,
     retries: _timing.orphanRetries,
     delayMs: _timing.orphanRetryDelayMs,
     timeoutMs: _timing.broadcastTimeoutMs,
