@@ -41,6 +41,7 @@ describe("health route — integration", () => {
     delete process.env.SERVER_DAILY_SPEND_SATS;
     delete process.env.BSV_WALLET_SPEND_DISABLED;
     delete process.env.HEALTH_TOKEN;
+    delete process.env.BSV_BROADCASTER_KINDS;
   });
 
   afterEach(() => {
@@ -53,6 +54,33 @@ describe("health route — integration", () => {
       headers: { "x-forwarded-for": ip },
     });
   }
+
+  it("broadcaster block: unset → ARC for every kind, no issue", async () => {
+    const { GET } = await import("./route");
+    const body = await (await GET(makeRequest(nextIp()))).json();
+    expect(body.broadcaster).toEqual({
+      kinds: { post_log: "arc", free_boot: "arc", boot: "arc", consolidation: "arc" },
+      invalid: [],
+    });
+    expect(body.issues).not.toContain("broadcaster_config_invalid");
+  });
+
+  it("broadcaster block: only server kinds move; bad tokens are a NON-critical, sanitized issue", async () => {
+    process.env.BSV_BROADCASTER_KINDS = " post_log , boot, Bad-Token!, consolidation";
+    const { GET } = await import("./route");
+    const res = await GET(makeRequest(nextIp()));
+    const body = await res.json();
+    expect(body.broadcaster.kinds).toEqual({
+      post_log: "broadcaster",
+      free_boot: "arc",
+      boot: "arc",
+      consolidation: "arc",
+    });
+    expect(body.broadcaster.invalid).toEqual(["boot", "<invalid>", "consolidation"]);
+    expect(body.issues).toContain("broadcaster_config_invalid");
+    expect(res.status).toBe(200);
+    expect(body.ok).toBe(true);
+  });
 
   it("returns response with correct snapshot structure", async () => {
     const { GET } = await import("./route");

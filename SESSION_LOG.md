@@ -45,6 +45,14 @@
   - `BootContext.tsx` shows the notice once per paid boost unresolved 30+ min, after each resolver pass. It is passive: refs not frozen state, a shared notice timer, an in-memory seen set plus localStorage, marked seen before showing.
   - Copy (owner-approved): "Your boost is still confirming. You won't be charged twice."
   - Plan audited (APPROVE WITH CHANGES, adopted). Unit 648, integration 114, lint, tsc, build.
+- **Broadcaster step 6 (the switch, UNSET):**
+  - New `server-broadcast-config.ts` (env `BSV_BROADCASTER_KINDS`, server kinds only).
+  - `broadcast-provider.ts` gains a processGlobal selection: the adapter is injected, never imported by the browser module, and `MOVABLE_KINDS` is enforced in `activeProvider`.
+  - `ClassifiedBroadcast.provider`; the ARC counters skip non-ARC answers.
+  - Applied at the start of `sendPayment` / `resolveServerSends`.
+  - `/api/health` `broadcaster` block + a non-critical `broadcaster_config_invalid`.
+  - The full pre-flip gate list is in DECISIONS, with a "leave UNSET" section in LAUNCH_CHECKLIST.
+  - Plan audited (APPROVE WITH CHANGES, adopted). Unit 659, integration 116, lint, tsc, build. The browser bundle still has no adapter code.
 
 ## 2026-12-21 — Safety track item 1: WhatsOnChain read retry
 

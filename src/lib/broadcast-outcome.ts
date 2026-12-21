@@ -76,6 +76,8 @@ export interface ClassifiedBroadcast {
    * Any copy that changes `outcome` must drop or recompute it.
    */
   answered?: boolean;
+  /** Which service actually answered (set by the providers; absent = legacy ARC path). */
+  provider?: "arc" | "broadcaster";
 }
 
 /** Rejection codes that are properties of the tx bytes (hold regardless of time/policy). */

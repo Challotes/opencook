@@ -34,6 +34,7 @@ import { sweepOrphans } from "./anchor-sweep";
 import { recordPostLog } from "./onchain";
 import { networkAnswered, sendOnce } from "./send-flow";
 import type { SendEntry } from "./send-ledger";
+import { applyServerBroadcastConfig } from "./server-broadcast-config";
 import { type ServerLedger, serverLedgerFor } from "./server-ledger";
 import { isServerSpendDisabled, withWalletMutex } from "./wallet";
 
@@ -116,7 +117,8 @@ async function resendPass(ledger: ServerLedger, attempted: Set<string>): Promise
       // (crash mid-send) — that counts as a non-answer (H2).
       if (e.state === "pending" && !e.hadNonAnswer) ledger.update(e.txid, { hadNonAnswer: true });
       const c = await sendOnce(tx, { timeoutMs: _timing.resendTimeoutMs, kind: e.kind });
-      recordArcClassified("server_send", c, "resolver_resend"); // LOG-ONLY (F1 evidence)
+      // LOG-ONLY (F1 evidence): ARC answers only.
+      if (c.provider !== "broadcaster") recordArcClassified("server_send", c, "resolver_resend");
       sent++;
       const answered = networkAnswered(c);
       if (answered) attempted.add(e.txid);
@@ -135,6 +137,8 @@ async function resendPass(ledger: ServerLedger, attempted: Set<string>): Promise
 
 /** One resolver pass (see the file header). Never throws for a single entry. */
 export async function resolveServerSends(db: DB = defaultDb): Promise<ResolveReport> {
+  // Which service each server payment kind uses (broadcaster step 6; unset = ARC).
+  applyServerBroadcastConfig();
   const ledger = serverLedgerFor(db);
   const attempted = new Set<string>();
   let recorded = recordPass(db, ledger, attempted);

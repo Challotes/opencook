@@ -125,13 +125,24 @@ The link-preview image is drawn in code (`src/app/opengraph-image.tsx`, `ImageRe
 
 **Step 5b is built (2026-12-21):** the browser now tells the booster once ("Your boost is still confirming. You won't be charged twice.") when a paid boost has been unresolved for 30+ minutes. This applies under ARC today too. It is read-only and passive. A boost that silently ends released or unrecorded at 24h still gets no message; that's a later improvement.
 
-**Before any flip:**
-- handling a payment recorded live that later turns REJECTED;
-- step 7 before paid boosts;
-- the wallet and client-boot refusing to store a payment without EF.
+**Step 6 is built (2026-12-21): the switch exists and is UNSET.**
+- Env `BSV_BROADCASTER_KINDS` (a comma list, e.g. `post_log`) chooses which of the SERVER's own payments go through the Broadcaster. Unset = ARC for everything, so deploying it changed nothing. Changing it needs a restart, not a rebuild.
+- Only `post_log` and `free_boot` can ever move. That is enforced in `activeProvider` itself (`MOVABLE_KINDS`), not just in the parser. The browser's `boot`/`consolidation` stay on ARC.
+- `server-broadcast-config.ts` reads it and injects the adapter. It is applied at the start of every `sendPayment` and every `resolveServerSends`. The browser module never imports the adapter.
+- `/api/health` shows `broadcaster.kinds` per kind plus sanitized `invalid` tokens (a non-critical `broadcaster_config_invalid` issue).
+- The ARC counters only count answers that ARC actually gave (`ClassifiedBroadcast.provider`).
+
+**Before any flip, ALL of these must be done (do not set `BSV_BROADCASTER_KINDS` until then):**
+1. **Recorded live, later dropped.** Today one node's ACCEPTED is enough to record a payment, and nothing re-checks it. Chosen fix ("6b"): for Broadcaster answers, ACCEPTED/SEEN are not final; record only at SEEN_MULTIPLE_NODES/MINED, otherwise keep it held. Give the resolver a distinct "provisional" signal so its `break` doesn't starve other entries. A post-record check was rejected (it would need backwards state moves).
+2. The wallet and client-boot refuse to store a payment without EF.
+3. "Inputs spent" on an already-mined (ARC-sent) tx is never read as a conflict.
+4. Step 7 before any paid-boost kind.
+5. Shadow mode (step 8) and the operator canary (step 9).
+6. **Rollback:** move a kind back to ARC only when `/api/health` `sends` shows no pending or held server sends at all (the counts are not split by kind).
+7. **Order:** `post_log` first, then `free_boot`.
 
 The rest below is still planned.
-- The switch will be a runtime server setting. The browser follows the server; it is not a build-time value.
+- The switch is a server env setting (`BSV_BROADCASTER_KINDS`, step 6; a restart, not a rebuild). The browser stays on ARC; if browser kinds ever move, the server will tell the browser which provider to use (never a build-time value).
 - The ARC URL will be pinned in our code (step 2), so an SDK upgrade can't move it.
 - The provider will sit at the send step that returns a classified outcome (`sendOnce`).
 - **boot-confirm** will move onto it (step 7). Its re-broadcast stays plain hex ("Send ledger": client-supplied parents can't be verified). If the Broadcaster can't take that, boot-confirm keeps ARC or only checks status. **It never builds EF from parents the client supplied.**

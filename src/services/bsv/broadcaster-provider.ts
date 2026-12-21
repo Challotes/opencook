@@ -26,12 +26,17 @@
  * It may throw (network error); `sendOnce` turns that into indeterminate.
  */
 
+import type { ClassifiedBroadcast } from "@/lib/broadcast-outcome";
 import {
   BROADCASTER_PROVISIONAL,
   type BroadcasterAnswer,
   classifyBroadcasterAnswer,
 } from "@/lib/broadcaster-outcome";
-import { arcProvider, type BroadcastProvider, type ProviderResult } from "./broadcast-provider";
+import { arcProvider, type BroadcastProvider } from "./broadcast-provider";
+
+/** An answer before the provider label is added in `send`. */
+type Answer = ClassifiedBroadcast & { answered: boolean };
+
 import { getTx, postTx } from "./broadcaster-client";
 
 type BsvTx = import("@bsv/sdk").Transaction;
@@ -100,14 +105,14 @@ export const broadcasterProvider: BroadcastProvider = {
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), budget);
     try {
-      return await run(tx, txid, ef, deadline, controller.signal);
+      return { ...(await run(tx, txid, ef, deadline, controller.signal)), provider: "broadcaster" };
     } finally {
       clearTimeout(timer);
     }
   },
 };
 
-const NOT_ANSWERED = (description: string): ProviderResult => ({
+const NOT_ANSWERED = (description: string): Answer => ({
   outcome: "indeterminate",
   answered: false,
   competingTxs: [],
@@ -121,12 +126,12 @@ async function run(
   ef: string,
   deadline: number,
   signal: AbortSignal
-): Promise<ProviderResult> {
+): Promise<Answer> {
   const left = () => deadline - Date.now();
 
   // 1. GET first.
   const first = await getTx(txid, signal);
-  let noVerdict: ProviderResult | null = null;
+  let noVerdict: Answer | null = null;
   const needsPost =
     isPending(first) ||
     (txStatusOf(first) === "REJECTED" && numericStatusOf(first) === 460) ||
@@ -168,7 +173,7 @@ async function finish(
   txid: string,
   deadline: number,
   signal: AbortSignal
-): Promise<ProviderResult> {
+): Promise<Answer> {
   const c = classifyBroadcasterAnswer(a);
 
   // 3. A REJECTED row that is not about the bytes is not final.

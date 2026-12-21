@@ -28,6 +28,7 @@ import { recordArcClassified } from "@/lib/arc-status-stats";
 import { processGlobal } from "@/lib/process-global";
 import { sendWithOrphanResend } from "./send-flow";
 import { outpointKey, type SendEntry } from "./send-ledger";
+import { applyServerBroadcastConfig } from "./server-broadcast-config";
 import { getServerLedger, type ServerLedger } from "./server-ledger";
 import { wocGetText } from "./woc-fetch";
 
@@ -400,6 +401,8 @@ class CommitRefused extends Error {
  * payment. Never rebuilds after a broadcast. See the file header.
  */
 export async function sendPayment(req: SendPaymentRequest): Promise<SendPaymentResult> {
+  // Which service each server payment kind uses (broadcaster step 6; unset = ARC).
+  applyServerBroadcastConfig();
   // Kill-switch backstop (Build C): no new server spend of any kind.
   if (isServerSpendDisabled()) {
     console.warn("OpenCook wallet: spending DISABLED (BSV_WALLET_SPEND_DISABLED) — not sending");
@@ -553,7 +556,9 @@ async function sendInner(
   // LOG-ONLY (F1 evidence): ARC's txStatus on a success. Every earlier send in
   // the loop above was `held` (never a success), so this final answer is the
   // only success it can see. Never throws; changes nothing below.
-  recordArcClassified("server_send", classified, inPlaceResends > 0 ? "inplace_resend" : "first");
+  if (classified.provider !== "broadcaster") {
+    recordArcClassified("server_send", classified, inPlaceResends > 0 ? "inplace_resend" : "first");
+  }
 
   // ── 5. Apply the shared outcome rules. ──
   let applied: ReturnType<ServerLedger["apply"]>;
