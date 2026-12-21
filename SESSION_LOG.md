@@ -14,6 +14,13 @@
   - Plan audited (APPROVE WITH CHANGES, adopted). Unit 569, integration 114, lint, tsc and build all pass.
   - Live data was checked first: all posts already use the standard form.
 - **Not pushed.** It needs a Railway backup first, plus the ARC tally, plus a check that no free boost is mid-flight.
+- Pushed later as deploy 10 (a15c748). A live post was confirmed on-chain.
+- **Broadcaster step 2:**
+  - New `broadcast-provider.ts`; `broadcast.ts` pins `ARC_URL`; `sendOnce` gets a `kind` and goes through `activeProvider`; `ClassifiedBroadcast.answered` added.
+  - The 5 send sites pass their kind. boot-confirm is untouched (step 7).
+  - All existing tests passed unedited. New tests: broadcast, broadcast-provider, the `answered` table, and networkAnswered. Unit 590, integration 114, lint, tsc, build.
+  - The browser bundle was compared with the live build: same chunk count (15), and the SDK marker strings sit in the same number of chunks. The pinned URL literal also appears in the send-flow chunk.
+  - Diff audited: SHIP.
 
 ## 2026-12-21 — Safety track item 1: WhatsOnChain read retry
 

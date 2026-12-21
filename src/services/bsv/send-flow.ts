@@ -14,7 +14,8 @@
  *   onAccepted   — side effect when an entry goes live (browser: its legacy
  *                  `_spent` set; server: none).
  *
- * Pure apart from the `broadcastTx` seam in ./broadcast (one mock point for
+ * Pure apart from the broadcast provider (./broadcast-provider), whose ARC
+ * provider calls the `broadcastTx` seam in ./broadcast (one mock point for
  * tests on both sides).
  */
 
@@ -23,7 +24,7 @@ import {
   classifyBroadcast,
   isReleasableRejection,
 } from "@/lib/broadcast-outcome";
-import { broadcastTx } from "./broadcast";
+import { activeProvider, type SendKind } from "./broadcast-provider";
 import type { SendEntry, SendLedger } from "./send-ledger";
 
 type BsvTx = import("@bsv/sdk").Transaction;
@@ -33,20 +34,25 @@ type BsvTx = import("@bsv/sdk").Transaction;
  * `timeoutMs` is given, no answer within it — is an `indeterminate` outcome
  * (code "" → not a network answer). A timeout does NOT cancel the broadcast:
  * the tx may still land, which is exactly why it is indeterminate.
+ *
+ * The provider is chosen by `activeProvider(kind)` (broadcast-provider.ts;
+ * ARC only today). The deadline and the never-throw rule live HERE, once, for
+ * every provider. `kind` lets a later switch move one kind of payment at a
+ * time; it is ignored for now.
  */
 export async function sendOnce(
   tx: BsvTx,
-  opts: { timeoutMs?: number } = {}
+  opts: { timeoutMs?: number; kind?: SendKind } = {}
 ): Promise<ClassifiedBroadcast> {
   try {
-    const p = broadcastTx(tx);
-    if (!opts.timeoutMs) return classifyBroadcast(await p);
+    const p = activeProvider(opts.kind).send(tx, { timeoutMs: opts.timeoutMs });
+    if (!opts.timeoutMs) return await p;
     let timer: ReturnType<typeof setTimeout> | undefined;
     const timeout = new Promise<never>((_, reject) => {
       timer = setTimeout(() => reject(new Error("broadcast timed out")), opts.timeoutMs);
     });
     try {
-      return classifyBroadcast(await Promise.race([p, timeout]));
+      return await Promise.race([p, timeout]);
     } finally {
       clearTimeout(timer);
     }
@@ -62,6 +68,8 @@ export interface OrphanResendOptions {
   delayMs: number;
   /** Per-broadcast deadline (see sendOnce). */
   timeoutMs?: number;
+  /** What is being paid (see sendOnce); ignored for now. */
+  kind?: SendKind;
   /** Called before each re-send: the previous send was a non-answer (H2). */
   onNonAnswer?: (txid: string) => void;
   onRetry?: () => void;
@@ -77,7 +85,7 @@ export async function sendWithOrphanResend(
   label: string,
   opts: OrphanResendOptions
 ): Promise<ClassifiedBroadcast> {
-  let c = await sendOnce(tx, { timeoutMs: opts.timeoutMs });
+  let c = await sendOnce(tx, { timeoutMs: opts.timeoutMs, kind: opts.kind });
   for (let i = 0; i < opts.retries && c.outcome === "held"; i++) {
     // This send got a non-answer: remember it before re-sending, so a later
     // time/policy-dependent rejection cannot release the inputs (H2).
@@ -87,7 +95,7 @@ export async function sendWithOrphanResend(
     );
     opts.onRetry?.();
     await new Promise((r) => setTimeout(r, opts.delayMs));
-    c = await sendOnce(tx, { timeoutMs: opts.timeoutMs });
+    c = await sendOnce(tx, { timeoutMs: opts.timeoutMs, kind: opts.kind });
   }
   return c;
 }
@@ -104,6 +112,8 @@ export async function sendWithOrphanResend(
  * fetch as code "500") are not answers either (M1).
  */
 export function networkAnswered(c: ClassifiedBroadcast): boolean {
+  if (c.answered !== undefined) return c.answered;
+  // Legacy rule for results built without the flag (same as ARC's classifier).
   if (c.outcome !== "indeterminate") return true;
   const code = c.code.trim();
   return code === "460" || code === "462";

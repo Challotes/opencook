@@ -414,9 +414,11 @@ function markNonAnswer(txid: string): void {
 function sendWithOrphanResend(
   tx: BsvTx,
   label: string,
+  kind: "boot" | "consolidation",
   onRetry?: () => void
 ): Promise<ClassifiedBroadcast> {
   return sendWithOrphanResendShared(tx, label, {
+    kind,
     retries: _timing.orphanRetries,
     delayMs: _timing.orphanRetryDelayMs,
     onNonAnswer: markNonAnswer,
@@ -791,7 +793,7 @@ async function _clientSideBootInner(
     }
 
     // ── Broadcast + classify (short same-tx re-send while orphan-held) ──
-    const classified = await sendWithOrphanResend(tx, "clientSideBoot", () =>
+    const classified = await sendWithOrphanResend(tx, "clientSideBoot", "boot", () =>
       onStatus?.("retrying")
     );
     const applied = applyOutcome(entry, classified);
@@ -965,7 +967,7 @@ export async function consolidateUtxos(
       };
     }
 
-    const classified = await sendWithOrphanResend(tx, "consolidateUtxos");
+    const classified = await sendWithOrphanResend(tx, "consolidateUtxos", "consolidation");
     const applied = applyOutcome(entry, classified);
     const txid = entry.txid;
 
@@ -1188,7 +1190,7 @@ async function _resolveInner(nudgePostId?: number): Promise<{ unresolved: number
       if (e.state === "pending" && !e.hadNonAnswer) {
         ledger.update(e.txid, { hadNonAnswer: true });
       }
-      const classified = await sendOnce(tx);
+      const classified = await sendOnce(tx, { kind: e.kind });
       if (networkAnswered(classified)) attempted.add(e.txid);
       applyOutcome(e, classified);
     }

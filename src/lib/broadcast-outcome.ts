@@ -67,6 +67,15 @@ export interface ClassifiedBroadcast {
    * inputs on such a rejection (see isReleasableRejection).
    */
   byteIntrinsic?: boolean;
+  /**
+   * Did the network give a REAL answer about THIS tx (see send-flow
+   * `networkAnswered`)? Set by every provider's classifier. For ARC: true for
+   * every outcome except indeterminate, and for indeterminate only on the
+   * tx-specific ARC codes 460/462 (read from `code` only). Optional so a
+   * hand-built result still works (networkAnswered falls back to that rule).
+   * Any copy that changes `outcome` must drop or recompute it.
+   */
+  answered?: boolean;
 }
 
 /** Rejection codes that are properties of the tx bytes (hold regardless of time/policy). */
@@ -134,6 +143,12 @@ function structuredStatusNumber(...values: string[]): number | null {
  * a raw ARC JSON body, or a thrown error.
  */
 export function classifyBroadcast(result: unknown): ClassifiedBroadcast {
+  const c = classifyArcResult(result);
+  const code = c.code.trim();
+  return { ...c, answered: c.outcome !== "indeterminate" || code === "460" || code === "462" };
+}
+
+function classifyArcResult(result: unknown): ClassifiedBroadcast {
   const r = asRecord(result);
   // Thrown errors, undefined, strings → we can't know what happened.
   if (!r || result instanceof Error) {
