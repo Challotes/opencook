@@ -57,7 +57,7 @@ const nextConfig: NextConfig = {
               `script-src 'self' 'unsafe-inline'${IS_DEV ? " 'unsafe-eval'" : ""}`,
               "style-src 'self' 'unsafe-inline'",
               "img-src 'self' data: blob: https://ordfs.network https://ordinals.gorillapool.io",
-              "connect-src 'self' https://api.whatsonchain.com https://arc.taal.com https://arc.gorillapool.io",
+              "connect-src 'self' https://api.whatsonchain.com https://arc.gorillapool.io https://arcade.gorillapool.io https://arcade-us-1.bsvblockchain.tech",
               "font-src 'self'",
               "frame-ancestors 'none'",
             ].join("; "),

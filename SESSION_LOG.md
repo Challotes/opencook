@@ -21,6 +21,11 @@
   - All existing tests passed unedited. New tests: broadcast, broadcast-provider, the `answered` table, and networkAnswered. Unit 590, integration 114, lint, tsc, build.
   - The browser bundle was compared with the live build: same chunk count (15), and the SDK marker strings sit in the same number of chunks. The pinned URL literal also appears in the send-flow chunk.
   - Diff audited: SHIP.
+- Step 2 pushed as deploy 11 (aa77db5). The owner tested a post, a free boost and a paid boost; all worked. The ARC tally caught its first weak answer: the paid boost's confirm re-broadcast got "STORED".
+- **Broadcaster step 3 (security config):**
+  - `next.config.ts` connect-src adds the two BSV Broadcaster hosts and drops `arc.taal.com`.
+  - `next-config.test.ts` pins connect-src as an exact ordered list, with banned tokens.
+  - Plan audited (APPROVE WITH CHANGES, adopted). Unit 593, integration 114, lint, tsc, build.
 
 ## 2026-12-21 — Safety track item 1: WhatsOnChain read retry
 
