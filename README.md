@@ -56,7 +56,7 @@ The fairness formula (Phase 1): contribution weight = `sqrt(engagement) × time_
 ```bash
 git clone https://github.com/Challotes/opencook
 cd opencook
-npm install
+npm ci
 cp .env.example .env.local
 npm run dev
 ```

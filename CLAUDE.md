@@ -250,6 +250,8 @@ npm run lint     # Biome linting
 npm run format   # Biome formatting
 ```
 
+The production image installs with `npm ci` (Dockerfile), so **any `package.json` change must commit the matching `package-lock.json`**, or the Railway build fails. Railway builds from the Dockerfile (confirmed from a build log, 2026-12-21); `railway.toml`'s `buildCommand` is not used.
+
 ## Reviewing outside PRs
 
 Outside contributors fork + PR (see `CONTRIBUTING.md`; credit model in DECISIONS "Outside code contributions"). When asked to review a PR:

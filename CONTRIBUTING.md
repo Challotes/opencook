@@ -100,6 +100,7 @@ Nothing is scored today. The record just has to be good enough to measure fairly
 
 - **Never commit secrets** — no keys, passwords or `.env` files.
 - **Ask first** (open an issue) before adding new libraries, or changing anything that handles money, keys or identity (`src/services/bsv/`, `src/services/fairness/`, `src/app/api/boot-confirm/`). These get a careful security review.
+- **Commit `package-lock.json` with any `package.json` change.** The site is built with `npm ci`, which installs exactly what the lockfile says and fails the build if the two disagree.
 - **Don't reformat files you didn't change.** Mass reformatting makes it harder to see who wrote what.
 - **Keep the history intact if you fork.** Fork rather than copy, and don't rewrite or squash past commits, so everyone's credit travels with the code.
 
