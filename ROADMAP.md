@@ -343,7 +343,7 @@ A boost went out while ARC was holding its parent tx as an orphan; the old code 
 
 **Live 2026-12-16/17:** deploys 1-6 (booter-funded boot-confirm, PBKDF2 R1, stale-page refresh, Next 16.5.2 + audit 0, ARC status counters, share card step 1). Review gates per kind of change are in DECISIONS.
 
-**Share card step 2 (pending, gated):** let link-preview bots through `robots.ts` while search engines stay blocked. Security config, so an auditor reviews the plan before it is built. Until then X, Facebook, Discord and LinkedIn show a bare link; Telegram already shows the card.
+**Share card step 2 (built 2026-12-20, not yet pushed):** link-preview bots are let through `robots.ts` while search engines and AI crawlers stay blocked. Plan and finished diff each audited (SHIP). Until it is pushed, X, Facebook, Discord and LinkedIn show a bare link; Telegram already shows the card. **Noted for the safety track:** `railway.toml` still says `builder = "nixpacks"`, but Railway builds from the Dockerfile; tidying it is a build-pipeline change with its own gate.
 
 **Safety track: PAUSED while feature work runs. Resume here, in this order:**
 1. **WhatsOnChain 429 retry** in `wallet.ts` (`readWocUnspent`, `getSourceTransaction`): about 2 retries, jitter, within the existing 10s deadline. Its own deploy. (The cause of the intermittent `balance_read_failed` health issue.)

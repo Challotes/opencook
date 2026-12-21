@@ -2,6 +2,14 @@
 
 > Short summaries of each working session. AI agents: add an entry before ending any significant session.
 
+## 2026-12-20 — Share card step 2 (preview bots)
+
+- **Category:** security config (robots.txt), docs.
+- `src/app/robots.ts`: while indexing is off, named link-preview bots (Twitterbot, facebookexternalhit, TelegramBot, WhatsApp, Discordbot, Slackbot-LinkExpanding, LinkedInBot) get `Allow: /` minus `/api/`; everyone else keeps `Disallow: /`. Indexing-on output and the noindex meta unchanged. New `src/app/robots.test.ts`.
+- Plan audited before build (Facebot dropped); finished diff audited: SHIP. Unit 540, integration 113, lint, tsc, build, and the served robots.txt checked.
+- **Deferred:** `railway.toml` still says nixpacks (build-pipeline change, safety track); Bluesky/Mastodon preview bots until their agent names are checked.
+- **Not pushed.** After the push: X, Facebook and LinkedIn preview checkers. Next: design discussion for the four features, then the paused safety track.
+
 ## 2026-12-17 — Deploy record + full docs check
 
 - **Category:** docs (deploy record, doc accuracy, public wording).
