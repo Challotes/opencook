@@ -2,6 +2,16 @@
 
 > Short summaries of each working session. AI agents: add an entry before ending any significant session.
 
+## 2026-12-21 — Safety track item 1: WhatsOnChain read retry
+
+- **Category:** reliability on a money path (server wallet).
+- Pushed share card step 2 first: deploy 7 (96e0e1c) is live, health is OK, and robots.txt serves the preview-bot list.
+- New `src/services/bsv/woc-fetch.ts` + `woc-fetch.test.ts`. `wallet.ts` reads the coin list and source txs through it, and checks the source-tx id. New cases in `wallet.test.ts` and `boot-orchestrator.test.ts`. The two server-ledger integration tests stub the backoff sleep.
+- Plan audited (APPROVE WITH CHANGES, all adopted) and diff audited (SHIP WITH FIXES, both LOW fixes applied). Unit 563, integration 113, lint, tsc and build all pass. Semgrep/CodeQL and the Codex lane were not installed, so the review was manual only.
+- Found the Genesis-button blank-feed bug already fixed; removed it from the safety list.
+- **Deferred:** a shared in-flight `/api/health` snapshot.
+- **Not pushed:** it needs a Railway backup first (money path), plus the ARC tally. Next: safety item 2, `npm ci`.
+
 ## 2026-12-20 — Share card step 2 (preview bots)
 
 - **Category:** security config (robots.txt), docs.

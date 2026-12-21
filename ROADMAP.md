@@ -346,12 +346,12 @@ A boost went out while ARC was holding its parent tx as an orphan; the old code 
 **Share card step 2 (built 2026-12-20, not yet pushed):** link-preview bots are let through `robots.ts` while search engines and AI crawlers stay blocked. Plan and finished diff each audited (SHIP). Until it is pushed, X, Facebook, Discord and LinkedIn show a bare link; Telegram already shows the card. **Noted for the safety track:** `railway.toml` still says `builder = "nixpacks"`, but Railway builds from the Dockerfile; tidying it is a build-pipeline change with its own gate.
 
 **Safety track: PAUSED while feature work runs. Resume here, in this order:**
-1. **WhatsOnChain 429 retry** in `wallet.ts` (`readWocUnspent`, `getSourceTransaction`): about 2 retries, jitter, within the existing 10s deadline. Its own deploy. (The cause of the intermittent `balance_read_failed` health issue.)
+1. **WhatsOnChain 429 retry: BUILT 2026-12-21** (`woc-fetch.ts`, plan and diff audited; see DECISIONS "Server wallet: WhatsOnChain read retry"). Its own deploy, with a Railway backup first. Follow-up: one shared in-flight `/api/health` snapshot.
 2. **`npm ci` build change** (held back from batch E, commit a562b2e): its own deploy. Railway builds from the Dockerfile.
 3. **Broadcaster (owner decided 2026-12-17):** make the broadcaster switchable by a setting (~1-2 days). The full BSV Broadcaster migration (~6-8 days, staged) is deferred until legacy ARC announces retirement or has an outage, or traffic makes it worth it; get an outside BSV opinion first. See DECISIONS.
 4. **ARC "2xx = live" fix (audit F1):** decided from the `/api/health` `arcStatus` counts (read and tallied before every push, since they reset on deploy). Either standalone or folded into the broadcaster migration. Pre-build audit changes: no in-place resend on a weak success, resolver backoff, a browser check before the 24h release of a paid boost.
 5. **PBKDF2 R2** (write `enc2:` at 600k): 2-4 weeks after R1 went live (2026-12-16), after a cheap-Android timing check.
-6. **Small fixes:** recovery-file `</script>` escape in name/hint; `Credit-for:` for b53cab0; an index on `posts.content_id`; Genesis-button blank-feed bug.
+6. **Small fixes:** recovery-file `</script>` escape in name/hint; `Credit-for:` for b53cab0; an index on `posts.content_id`. (The Genesis-button blank-feed bug is already fixed: `handleGoOrigin` catches a failed load and un-fades.)
 7. **Contribution template repo** for other OpenCook projects.
 
 ## Collectibles (display-only ordinals/tokens) — FOUNDATION BUILT 2026-08-16

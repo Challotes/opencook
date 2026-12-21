@@ -16,6 +16,7 @@ import { executeBoot } from "@/services/fairness/boot-orchestrator";
 import { ackSend, releaseSend } from "../../../scripts/release-send.mjs";
 import { serverLedgerFor } from "./server-ledger";
 import { __resetWalletForTests, __setWalletTimingForTests } from "./wallet";
+import { __setWocDepsForTests } from "./woc-fetch";
 
 const SERVER = PrivateKey.fromRandom();
 const SERVER_ADDR = SERVER.toPublicKey().toAddress().toString();
@@ -62,6 +63,7 @@ const savedEnv = { ...process.env };
 beforeEach(() => {
   process.env.BSV_SERVER_WIF = SERVER.toWif(); // throwaway test key
   delete process.env.BSV_WALLET_SPEND_DISABLED;
+  __setWocDepsForTests({ sleep: async () => {} }); // no real WoC backoff waits
   __resetWalletForTests();
   __setWalletTimingForTests({ orphanRetries: 1, orphanRetryDelayMs: 0, broadcastTimeoutMs: 50 });
   for (const t of ["payouts", "bootboard", "boot_grants", "server_sends", "posts"]) {
@@ -80,6 +82,7 @@ beforeEach(() => {
 });
 
 afterEach(() => {
+  __setWocDepsForTests();
   process.env = { ...savedEnv };
 });
 
