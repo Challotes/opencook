@@ -26,6 +26,12 @@
   - `next.config.ts` connect-src adds the two BSV Broadcaster hosts and drops `arc.taal.com`.
   - `next-config.test.ts` pins connect-src as an exact ordered list, with banned tokens.
   - Plan audited (APPROVE WITH CHANGES, adopted). Unit 593, integration 114, lint, tsc, build.
+- Step 3 pushed as deploy 12 (6babbab); the live header shows the new connect-src. The owner's paid boost after it worked. Its confirm re-broadcast again answered "STORED" (weak); both weak answers in the tally come from that path.
+- **Broadcaster step 4:**
+  - Extra safe probes, owner-approved: an EF-only re-send (no leftover numeric status), a malformed body, and an old tx with one output altered (invalid signature, can't move money). These captured the real 400/461 and REJECTED/461 shapes.
+  - New `src/lib/broadcaster-outcome.ts` + tests (real captures, plus spec/source-derived cases, labelled).
+  - Plan reviewed by the auditor and the BSV agent; both found mapping errors, now fixed (PENDING_RETRY never answered; "no network verdict" answered; real status names only).
+  - Diff audited (SHIP WITH FIXES: real txids in the fixtures, a txStatus counts only on a 2xx, DECISIONS wording); fixes applied. Step-5 must-handle list recorded. DECISIONS release wording corrected. Unit 612, integration 114, lint, tsc, build.
 
 ## 2026-12-21 — Safety track item 1: WhatsOnChain read retry
 
