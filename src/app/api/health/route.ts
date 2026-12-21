@@ -4,6 +4,7 @@ import { db } from "@/lib/db";
 import { rateLimit } from "@/lib/rate-limit";
 import { dailySpendStatus } from "@/lib/server-spend-budget";
 import { pendingAnchorCount } from "@/services/bsv/anchor-sweep";
+import { serverBroadcastConfig } from "@/services/bsv/server-broadcast-config";
 import { serverLedgerFor } from "@/services/bsv/server-ledger";
 import { getServerAddress, getWalletBalances, isServerSpendDisabled } from "@/services/bsv/wallet";
 import { FAIRNESS_CONFIG } from "@/services/fairness/config";
@@ -71,6 +72,15 @@ interface HealthSnapshot {
    * or addresses. Remove when F1 ships.
    */
   arcStatus: ArcStatusSnapshot;
+  /**
+   * Which service each kind of payment is sent through (broadcaster step 6,
+   * env BSV_BROADCASTER_KINDS; unset = ARC for all). `invalid` = ignored tokens
+   * (sanitized). Read from env, not from the live selection.
+   */
+  broadcaster: {
+    kinds: Record<"post_log" | "free_boot" | "boot" | "consolidation", "arc" | "broadcaster">;
+    invalid: string[];
+  };
 }
 
 let cached: { snap: HealthSnapshot; at: number } | null = null;
@@ -140,6 +150,11 @@ async function buildSnapshot(): Promise<HealthSnapshot> {
   if (sendsUnrecorded) issues.push("sends_unrecorded");
   if (sendsReleasedFree) issues.push("sends_released_free");
   if (sends.stuckLong) issues.push("sends_stuck_long");
+  // Non-critical: BSV_BROADCASTER_KINDS holds something that isn't a movable kind.
+  const broadcastCfg = serverBroadcastConfig();
+  if (broadcastCfg.invalid.length > 0) issues.push("broadcaster_config_invalid");
+  const onBroadcaster = (k: "post_log" | "free_boot") =>
+    broadcastCfg.kinds.includes(k) ? ("broadcaster" as const) : ("arc" as const);
 
   // "ok" = nothing the operator must act on. A failed balance read is a transient
   // WoC hiccup (not operator-actionable), so it does NOT flip ok→false and won't
@@ -170,6 +185,15 @@ async function buildSnapshot(): Promise<HealthSnapshot> {
       ceilingReached,
     },
     arcStatus: arcStatusSnapshot(), // never throws; informational only
+    broadcaster: {
+      kinds: {
+        post_log: onBroadcaster("post_log"),
+        free_boot: onBroadcaster("free_boot"),
+        boot: "arc", // browser-built: always ARC until step 7 and its gates
+        consolidation: "arc",
+      },
+      invalid: broadcastCfg.invalid,
+    },
   };
 }
 

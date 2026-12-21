@@ -142,6 +142,12 @@ Goal: prove the deploy MECHANICS with no real domain, no funded key, a junk DB. 
 - [ ] `wallet.ts` invalid-WIF handler: log `e.message` only (avoid echoing key material on misconfig).
 - [ ] Reconcile SECURITY_AUDIT.md (H3 effectively resolved). Tracked debt: PBKDF2 600k (R1 read-both LIVE 2026-12-16; R2 write pending), CSP nonce, authenticated financial reads.
 
+## Broadcaster setting (`BSV_BROADCASTER_KINDS`) — leave UNSET
+
+- [ ] **Do NOT set `BSV_BROADCASTER_KINDS` on Railway** until every pre-flip gate in DECISIONS "Broadcaster: a switch with the BSV Broadcaster ready but off" is done. Unset = all payments via legacy ARC (today's behaviour).
+- After any deploy, check that `/api/health` `broadcaster.kinds` shows `"arc"` for every kind and that `broadcaster_config_invalid` is absent.
+- When the gates are done: flip `post_log` first, then `free_boot`. To go back to ARC, first check that `/api/health` `sends` shows no pending or held server sends at all.
+
 ## Server send ledger (Batch C) — deploy steps + operator runbook
 
 > **LIVE since 2026-12-16** (two audit rounds; deployed and phone-tested). The before/after boxes below were not re-ticked one by one. Keep them as the procedure for any future deploy that changes the server wallet. The runbook further down is the permanent part.

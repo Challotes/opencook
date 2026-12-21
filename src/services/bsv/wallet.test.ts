@@ -24,8 +24,14 @@ vi.hoisted(() => {
 });
 const { broadcastTx } = vi.hoisted(() => ({ broadcastTx: vi.fn() }));
 vi.mock("./broadcast", () => ({ broadcastTx }));
+// The env reader is stubbed so a test can inject a provider selection directly
+// (the real one re-applies env on every send — env is the source of truth).
+vi.mock("./server-broadcast-config", () => ({ applyServerBroadcastConfig: vi.fn() }));
 
+import { __resetArcStatusForTests, arcStatusSnapshot } from "@/lib/arc-status-stats";
+import { __resetProviderSelectionForTests, setProviderSelection } from "./broadcast-provider";
 import { outpointKey } from "./send-ledger";
+import { applyServerBroadcastConfig } from "./server-broadcast-config";
 import { __setServerLedgerForTests, ServerLedger } from "./server-ledger";
 import {
   __resetWalletForTests,
@@ -438,6 +444,39 @@ describe("WhatsOnChain busy (429 / 5xx): bounded retry on reads only", () => {
       reason: "source_unavailable",
     });
     expect(broadcastTx).not.toHaveBeenCalled();
+  });
+});
+
+describe("broadcaster setting (step 6)", () => {
+  afterEach(() => __resetProviderSelectionForTests());
+
+  it("a payment answered by the Broadcaster is NOT counted in the ARC tally; ARC answers are", async () => {
+    __resetArcStatusForTests();
+    addFunding(10_000);
+    addFunding(11_000);
+    const fake = {
+      name: "broadcaster" as const,
+      send: vi.fn(async () => ({
+        outcome: "live" as const,
+        answered: true,
+        provider: "broadcaster" as const,
+        competingTxs: [],
+        code: "SEEN_MULTIPLE_NODES",
+        description: "",
+      })),
+    };
+    setProviderSelection(fake, ["free_boot"]);
+    vi.mocked(applyServerBroadcastConfig).mockClear();
+    expect((await sendPayment(req({ postId: 1 }))).status).toBe("live");
+    expect(applyServerBroadcastConfig).toHaveBeenCalledTimes(1); // applied on every send
+    expect(fake.send).toHaveBeenCalledTimes(1);
+    expect(broadcastTx).not.toHaveBeenCalled();
+    expect(arcStatusSnapshot().bySource.server_send).toEqual({});
+
+    __resetProviderSelectionForTests();
+    broadcastTx.mockResolvedValueOnce(SUCCESS);
+    expect((await sendPayment(req({ postId: 2 }))).status).toBe("live");
+    expect(arcStatusSnapshot().bySource.server_send).toEqual({ SEEN_ON_NETWORK: 1 });
   });
 });
 

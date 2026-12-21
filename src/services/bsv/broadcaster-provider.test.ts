@@ -107,7 +107,7 @@ describe("broadcasterProvider: flows", () => {
     gets.push(NOT_FOUND, row("RECEIVED"), row("ACCEPTED_BY_NETWORK"));
     posts.push(received);
     const r = await broadcasterProvider.send(await signedTx(), { timeoutMs: 10_000 });
-    expect(r).toMatchObject({ outcome: "live", answered: true });
+    expect(r).toMatchObject({ outcome: "live", answered: true, provider: "broadcaster" });
     expect(postsMade()).toBe(1);
   });
 
@@ -344,7 +344,7 @@ describe("broadcasterProvider: no EF and failures", () => {
   it("no Extended Format → handed to legacy ARC unchanged, nothing sent to the Broadcaster", async () => {
     broadcastTx.mockResolvedValueOnce({ status: "success", txid: "", message: "SEEN_ON_NETWORK" });
     const r = await broadcasterProvider.send(await signedTx(false), { timeoutMs: 10_000 });
-    expect(r).toMatchObject({ outcome: "live" });
+    expect(r).toMatchObject({ outcome: "live", provider: "arc" }); // ARC answered
     expect(broadcastTx).toHaveBeenCalledTimes(1);
     expect(calls).toHaveLength(0);
   });
