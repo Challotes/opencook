@@ -1,9 +1,17 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 
-// The production CSP exactly as shipped before the dev-only unsafe-eval change
-// (captured from the pre-change code). Production output must stay byte-identical.
-const PRODUCTION_CSP =
-  "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob: https://ordfs.network https://ordinals.gorillapool.io; connect-src 'self' https://api.whatsonchain.com https://arc.taal.com https://arc.gorillapool.io; font-src 'self'; frame-ancestors 'none'";
+// The production CSP, byte for byte. Change it only on purpose, with a
+// security-config review (DECISIONS "Review gates per kind of change").
+// connect-src (2026-12-21, broadcaster step 3): WhatsOnChain, GorillaPool's
+// legacy ARC, and the two BSV Broadcaster hosts; TAAL's shut-down ARC removed.
+const CONNECT_SRC = [
+  "'self'",
+  "https://api.whatsonchain.com",
+  "https://arc.gorillapool.io",
+  "https://arcade.gorillapool.io",
+  "https://arcade-us-1.bsvblockchain.tech",
+];
+const PRODUCTION_CSP = `default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob: https://ordfs.network https://ordinals.gorillapool.io; connect-src ${CONNECT_SRC.join(" ")}; font-src 'self'; frame-ancestors 'none'`;
 
 async function cspFor(nodeEnv: string | undefined): Promise<string> {
   vi.stubEnv("NODE_ENV", nodeEnv);
@@ -45,9 +53,28 @@ describe("next.config CSP", () => {
     expect(csp).toContain(
       "img-src 'self' data: blob: https://ordfs.network https://ordinals.gorillapool.io"
     );
-    expect(csp).toContain(
-      "connect-src 'self' https://api.whatsonchain.com https://arc.taal.com https://arc.gorillapool.io"
-    );
+    expect(csp).toContain(`connect-src ${CONNECT_SRC.join(" ")};`);
     expect(csp).toContain("frame-ancestors 'none'");
+  });
+
+  it("connect-src is exactly the allow-list: exact https hosts only, nothing dead or broad", async () => {
+    const csp = await cspFor("production");
+    const directive = csp.split("; ").find((d) => d.startsWith("connect-src "));
+    expect(directive).toBeDefined();
+    const tokens = (directive as string).split(" ").slice(1);
+    expect(tokens).toEqual(CONNECT_SRC);
+    for (const t of tokens.slice(1)) expect(t).toMatch(/^https:\/\/[a-z0-9.-]+$/);
+    for (const banned of [
+      "*",
+      "http:",
+      "ws:",
+      "wss:",
+      "data:",
+      "blob:",
+      "arc.taal.com",
+      "bsvb.tech",
+    ]) {
+      expect(directive).not.toContain(banned);
+    }
   });
 });
