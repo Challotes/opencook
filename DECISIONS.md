@@ -90,7 +90,26 @@ The Dockerfile installs with `npm ci` instead of `npm install`. The image now ge
   - build and tests pass from that install.
 
   There's no local Linux/Docker, so the Railway build is the real Linux test. A failed build leaves the running deploy in place; rollback is a revert.
-- **Flagged, not done:** Node 20 reached end-of-life in April 2026. Moving the image to a newer Node is a separate runtime change with its own plan.
+- **Flagged, then done:** Node 20 reached end-of-life in April 2026. Moving the image to a newer Node was a separate runtime change with its own plan. See "Runtime: Node 24" below.
+
+## Runtime: Node 24 (2026-12-22, plan reviewed by the devops agent)
+
+The Docker image moves from `node:20-slim` to **`node:24-bookworm-slim`**.
+- **Why:** Node 20 went end-of-life on 2026-04-30, so the runtime serving every request, which holds the server wallet key in memory, had stopped getting security fixes. Node 24 is LTS, supported to 2028-04-30.
+- **Why 24:**
+  - Local dev and the whole test suite already run on Node 24, so it's the runtime we actually test on.
+  - Node 22 ends sooner (2027-04-30).
+  - Node 26 needs better-sqlite3's next major version (12 → 13, which moved to N-API): its own change. Our 12.6.2 supports Node 20–25.
+- **Only Node changes:**
+  - The Debian codename is pinned to bookworm, the same OS as before.
+  - The `@types/node` bump, a package.json `engines` field and the Debian trixie move are each left as their own later step.
+  - Same better-sqlite3 version, so the DB file and WAL are untouched, and there's no migration.
+- **Build log:** a `RUN node --version && npm --version` step records exactly what the floating tag resolved to. Record those versions here after the first deploy.
+- **Checks:**
+  - our code uses none of the APIs newer Node removed;
+  - better-sqlite3 has a Node 24 prebuild, and the image keeps python3/make/g++ as the compile fallback;
+  - npm 11 in the image installs our lock cleanly.
+- **Rollback:** revert the Dockerfile change. The DB is unaffected either way.
 
 ## Server wallet: WhatsOnChain read retry (2026-12-21, plan and diff each audited)
 

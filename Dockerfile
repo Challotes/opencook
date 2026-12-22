@@ -1,4 +1,11 @@
-FROM node:20-slim
+# Node 24 LTS (supported to 2028-04-30); Node 20 went end-of-life 2026-04-30.
+# The Debian codename is pinned (bookworm, same OS as the old node:20-slim), so
+# a Node change never silently brings an OS change too. Node 26 would need a
+# better-sqlite3 major upgrade first. DECISIONS "Runtime: Node 24".
+FROM node:24-bookworm-slim
+
+# Record the exact Node / npm the floating tag resolved to, in the build log.
+RUN node --version && npm --version
 
 WORKDIR /app
 

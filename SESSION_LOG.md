@@ -124,6 +124,10 @@
 
   The parsed data is identical, fileVersion stays 1, and old files are unchanged. 12 new tests (`backup-template.escape.test.ts`); 7 of them fail on the old code. Plan and diff each auditor-reviewed. Unit 733, integration 116, lint, tsc, build.
 - Next: PBKDF2 R2 plan + phone speed-test page (ships ~2026-12-30); Node upgrade; then the features.
+- Pushed as deploy 18 (96fc8eb). Healthy.
+- PBKDF2 R2 is built and audited, and committed ONLY on branch `feat/pbkdf2-r2-write-v2` (baeb1f6, local, not merged). Merge on or after 2026-12-30, following that branch's LAUNCH_CHECKLIST merge steps. Speed test: iPhone 0.13 s and PC 0.14 s per 600k step.
+- **Node 24 runtime:** the Dockerfile moves `node:20-slim` → `node:24-bookworm-slim` (OS pinned), plus a build step printing the Node/npm versions. The plan was reviewed by the devops agent: Node 24 is LTS to 2028-04-30, and better-sqlite3 12.6.2 supports 20–25. DECISIONS "Runtime: Node 24".
+- Next: push the Node change (after a backup) + the owner smoke test; then the features.
 
 ## 2026-12-21 — Safety track item 1: WhatsOnChain read retry
 

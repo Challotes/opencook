@@ -51,7 +51,7 @@ The fairness formula (Phase 1): contribution weight = `sqrt(engagement) × time_
 
 ## Quick start
 
-**Requires Node 20+** (Next.js 16 + React 19.2 + Turbopack).
+**Requires Node 24** (the production image runs Node 24 LTS; Next.js 16 + React 19.2 + Turbopack). Node 26 isn't supported yet: the SQLite driver needs a major upgrade first.
 
 ```bash
 git clone https://github.com/Challotes/opencook
