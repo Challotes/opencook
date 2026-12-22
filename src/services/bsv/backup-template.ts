@@ -47,6 +47,31 @@ export interface BackupData {
   fileVersion?: number; // stamped centrally in generateBackupHtml — do not set per-caller
 }
 
+/**
+ * JSON that is safe to place RAW inside an inline HTML `<script>` and inside
+ * the `// @BACKUP_DATA_START … // @BACKUP_DATA_END` marker block.
+ *
+ * JSON.stringify alone is NOT safe there: a field (the user's hint, or a name
+ * carried in from an imported file) containing `</script>` or `<!--` ends or
+ * derails the script, so the file's offline unlock dies and the rest renders as
+ * HTML; one containing `}; // @BACKUP_DATA_END` ends restore-from-file.ts's
+ * marker regex early, so OpenCook can't restore the file either.
+ *
+ * Escapes (all valid JSON + JS string escapes, decoded back to the identical
+ * string by both JSON.parse and the JS engine — the data is unchanged):
+ *   `<` → \u003c  (no `</script`, `<!--` or `<script` can appear)
+ *   `/` → \/      (no `//`, so the END marker can't be matched inside the data)
+ *   U+2028 / U+2029 → \u2028 / \u2029 (line terminators for pre-ES2019 engines)
+ * `<` and `/` only occur inside JSON strings, so this never touches structure.
+ */
+export function jsonForScript(value: unknown): string {
+  return JSON.stringify(value)
+    .replace(/</g, "\\u003c")
+    .replace(/\//g, "\\/")
+    .replace(/\u2028/g, "\\u2028")
+    .replace(/\u2029/g, "\\u2029");
+}
+
 /** Escape a value for use in HTML body or attribute. */
 function escapeHtml(str: string): string {
   return str
@@ -112,10 +137,11 @@ export function generateBackupHtml(data: BackupData): string {
   const iconB64 = svgToBase64(ICON_SVG);
   const faviconUri = `data:image/svg+xml;base64,${iconB64}`;
 
-  // Safe JSON embed — JSON.stringify handles all escaping. Stamp the format
-  // version centrally so EVERY emitted file carries it, regardless of which
-  // caller built the BackupData (spread-then-override guarantees the stamp wins).
-  const dataJson = JSON.stringify({ ...data, fileVersion: RECOVERY_FILE_VERSION });
+  // Embedded raw inside <script>, so it goes through jsonForScript (see there).
+  // Stamp the format version centrally so EVERY emitted file carries it,
+  // regardless of which caller built the BackupData (spread-then-override
+  // guarantees the stamp wins).
+  const dataJson = jsonForScript({ ...data, fileVersion: RECOVERY_FILE_VERSION });
 
   const title = `OpenCook Recovery — ${data.name}`;
 
