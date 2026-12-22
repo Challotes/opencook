@@ -133,7 +133,14 @@ The link-preview image is drawn in code (`src/app/opengraph-image.tsx`, `ImageRe
 - The ARC counters only count answers that ARC actually gave (`ClassifiedBroadcast.provider`).
 
 **Before any flip, ALL of these must be done (do not set `BSV_BROADCASTER_KINDS` until then):**
-1. **Recorded live, later dropped.** Today one node's ACCEPTED is enough to record a payment, and nothing re-checks it. Chosen fix ("6b"): for Broadcaster answers, ACCEPTED/SEEN are not final; record only at SEEN_MULTIPLE_NODES/MINED, otherwise keep it held. Give the resolver a distinct "provisional" signal so its `break` doesn't starve other entries. A post-record check was rejected (it would need backwards state moves).
+1. ~~**Recorded live, later dropped.**~~ **DONE in step 6b (2026-12-21):**
+   - For the Broadcaster, ACCEPTED_BY_NETWORK / SEEN_ON_NETWORK are not final. The adapter keeps polling (only after its own POST) until SEEN_MULTIPLE_NODES / MINED / IMMUTABLE. Otherwise it returns `indeterminate, provisional` with answered false: held, never released, nothing recorded.
+   - A GET-first read of an accepted row returns provisional after ONE GET (no POST, no polling), so a stuck entry can't hold the wallet mutex.
+   - A provisional result wins over a remembered "no network verdict". Once a node has held it during the call (ACCEPTED/SEEN), any later non-final answer (5xx, 404, a not-final REJECTED) also returns provisional, never an answer the 24h bound could release.
+   - A resolver pass stops starting new resends after 20s (`passBudgetMs`), so a slow Broadcaster can't hold the wallet mutex for long. The "which service handled it" check falls back to the provider selected for the kind when an answer has no label (a sendOnce timeout).
+   - `ClassifiedBroadcast.provisional` is read ONLY by the server resolver's stop-the-pass rule (`if (!answered && !c.provisional) break`), so one slow entry doesn't starve the rest. ARC never sets it.
+   - Server-only: a Broadcaster entry still unsettled after 15 min is made live through the normal `apply` only if WhatsOnChain shows exactly that txid with a block height and ≥1 confirmation (`isMinedOnWoc`).
+   - A post-record check was rejected (it would need backwards state moves).
 2. The wallet and client-boot refuse to store a payment without EF.
 3. "Inputs spent" on an already-mined (ARC-sent) tx is never read as a conflict.
 4. Step 7 before any paid-boost kind.

@@ -89,7 +89,7 @@ describe("broadcasterProvider: OFF", () => {
 describe("broadcasterProvider: requests", () => {
   it("POSTs EF as text/plain to the pinned host, never with credentials", async () => {
     const tx = await signedTx();
-    gets.push(NOT_FOUND, row("ACCEPTED_BY_NETWORK"));
+    gets.push(NOT_FOUND, row("SEEN_MULTIPLE_NODES"));
     posts.push(received);
     await broadcasterProvider.send(tx, { timeoutMs: 10_000 });
     expect(BROADCASTER_URL).toBe("https://arcade-us-1.bsvblockchain.tech");
@@ -103,16 +103,22 @@ describe("broadcasterProvider: requests", () => {
 });
 
 describe("broadcasterProvider: flows", () => {
-  it("new tx: GET 404 → POST RECEIVED → poll → ACCEPTED → live", async () => {
-    gets.push(NOT_FOUND, row("RECEIVED"), row("ACCEPTED_BY_NETWORK"));
+  it("new tx: GET 404 → POST RECEIVED → poll → ACCEPTED → SEEN → SEEN_MULTIPLE_NODES → live", async () => {
+    gets.push(
+      NOT_FOUND,
+      row("RECEIVED"),
+      row("ACCEPTED_BY_NETWORK"),
+      row("SEEN_ON_NETWORK"),
+      row("SEEN_MULTIPLE_NODES")
+    );
     posts.push(received);
     const r = await broadcasterProvider.send(await signedTx(), { timeoutMs: 10_000 });
     expect(r).toMatchObject({ outcome: "live", answered: true, provider: "broadcaster" });
     expect(postsMade()).toBe(1);
   });
 
-  it("already known and settled → returned with NO POST", async () => {
-    gets.push(row("SEEN_ON_NETWORK"));
+  it("already known and settled (seen by several nodes) → returned with NO POST", async () => {
+    gets.push(row("SEEN_MULTIPLE_NODES"));
     expect(await broadcasterProvider.send(await signedTx(), { timeoutMs: 10_000 })).toMatchObject({
       outcome: "live",
     });
@@ -130,7 +136,7 @@ describe("broadcasterProvider: flows", () => {
 
   it("'no network verdict' → ONE re-POST; if it goes live → live", async () => {
     gets.push(row("REJECTED", { extraInfo: "no network verdict after 288 attempts" }));
-    gets.push(row("ACCEPTED_BY_NETWORK"));
+    gets.push(row("SEEN_MULTIPLE_NODES"));
     posts.push(received);
     expect(await broadcasterProvider.send(await signedTx(), { timeoutMs: 10_000 })).toMatchObject({
       outcome: "live",
@@ -138,18 +144,18 @@ describe("broadcasterProvider: flows", () => {
     expect(postsMade()).toBe(1);
   });
 
-  it("'no network verdict' → re-POST that stays provisional → the no-verdict answer (answered)", async () => {
+  it("'no network verdict' → re-POST that stays provisional → PROVISIONAL wins (held, NOT answered: a node may hold it)", async () => {
     gets.push(row("REJECTED", { extraInfo: "no network verdict after 288 attempts" }));
     posts.push(received);
     // every later GET stays RECEIVED
     for (let i = 0; i < 50; i++) gets.push(row("RECEIVED"));
     const r = await broadcasterProvider.send(await signedTx(), { timeoutMs: 1_200 });
-    expect(r).toMatchObject({ outcome: "indeterminate", answered: true });
+    expect(r).toMatchObject({ outcome: "indeterminate", answered: false, provisional: true });
     expect(postsMade()).toBe(1);
   });
 
   it("a REJECTED 460 intake row (earlier plain hex) → POST the EF", async () => {
-    gets.push(row("REJECTED", { status: 460 }), row("ACCEPTED_BY_NETWORK"));
+    gets.push(row("REJECTED", { status: 460 }), row("SEEN_MULTIPLE_NODES"));
     posts.push(received);
     expect(await broadcasterProvider.send(await signedTx(), { timeoutMs: 10_000 })).toMatchObject({
       outcome: "live",
@@ -158,7 +164,7 @@ describe("broadcasterProvider: flows", () => {
   });
 
   it("a 404 while polling → keep polling, never a second POST", async () => {
-    gets.push(NOT_FOUND, NOT_FOUND, NOT_FOUND, row("SEEN_ON_NETWORK"));
+    gets.push(NOT_FOUND, NOT_FOUND, NOT_FOUND, row("SEEN_MULTIPLE_NODES"));
     posts.push(received, received);
     expect(await broadcasterProvider.send(await signedTx(), { timeoutMs: 10_000 })).toMatchObject({
       outcome: "live",
@@ -173,7 +179,7 @@ describe("broadcasterProvider: flows", () => {
     const t0 = Date.now();
     const r = await broadcasterProvider.send(await signedTx(), { timeoutMs: 1_200 });
     expect(Date.now() - t0).toBeLessThan(1_200);
-    expect(r).toMatchObject({ outcome: "indeterminate", answered: false });
+    expect(r).toMatchObject({ outcome: "indeterminate", answered: false, provisional: true });
     expect(postsMade()).toBe(1);
   });
 
@@ -291,6 +297,89 @@ describe("broadcasterProvider: what the ledger does with its answers", () => {
     gets.push(row("PENDING_RETRY"));
     const answer = await broadcasterProvider.send(await signedTx(), { timeoutMs: 10_000 });
     expect(networkAnswered(answer)).toBe(false);
+  });
+});
+
+describe("broadcasterProvider: step 6b — only 'seen by several nodes' (or mined) is done", () => {
+  it("first GET ACCEPTED or SEEN_ON_NETWORK → provisional after ONE GET, no POST, no polling", async () => {
+    for (const s of ["ACCEPTED_BY_NETWORK", "SEEN_ON_NETWORK"]) {
+      calls = [];
+      gets.push(row(s));
+      const r = await broadcasterProvider.send(await signedTx(), { timeoutMs: 10_000 });
+      expect(r).toMatchObject({ outcome: "indeterminate", answered: false, provisional: true });
+      expect(calls).toHaveLength(1);
+    }
+  });
+
+  it("after our POST, stuck at ACCEPTED until the budget ends → provisional, not answered", async () => {
+    gets.push(NOT_FOUND);
+    for (let i = 0; i < 500; i++) gets.push(row("ACCEPTED_BY_NETWORK"));
+    posts.push(received);
+    const r = await broadcasterProvider.send(await signedTx(), { timeoutMs: 1_200 });
+    expect(r).toMatchObject({ outcome: "indeterminate", answered: false, provisional: true });
+    expect(postsMade()).toBe(1);
+  });
+
+  it("no-verdict → POST → ACCEPTED, then a 503: still PROVISIONAL (never the releasable no-verdict)", async () => {
+    gets.push(
+      row("REJECTED", { extraInfo: "no network verdict after 288 attempts" }),
+      row("ACCEPTED_BY_NETWORK"),
+      { status: 503, body: { error: "busy" } }
+    );
+    posts.push(received);
+    expect(await broadcasterProvider.send(await signedTx(), { timeoutMs: 10_000 })).toMatchObject({
+      outcome: "indeterminate",
+      answered: false,
+      provisional: true,
+    });
+  });
+
+  it("ACCEPTED, then only 404s until the budget ends: still PROVISIONAL", async () => {
+    gets.push(NOT_FOUND, row("ACCEPTED_BY_NETWORK"));
+    for (let i = 0; i < 500; i++) gets.push(NOT_FOUND);
+    posts.push(received);
+    expect(await broadcasterProvider.send(await signedTx(), { timeoutMs: 1_200 })).toMatchObject({
+      outcome: "indeterminate",
+      answered: false,
+      provisional: true,
+    });
+  });
+
+  it("ACCEPTED, then a not-final REJECTED: held as PROVISIONAL (a node held it)", async () => {
+    gets.push(NOT_FOUND, row("ACCEPTED_BY_NETWORK"), row("REJECTED", { status: 465 }));
+    posts.push(received);
+    expect(await broadcasterProvider.send(await signedTx(), { timeoutMs: 10_000 })).toMatchObject({
+      outcome: "indeterminate",
+      answered: false,
+      provisional: true,
+    });
+  });
+
+  it("ACCEPTED, then an intrinsic REJECTED (461) stays rejected", async () => {
+    gets.push(NOT_FOUND, row("ACCEPTED_BY_NETWORK"), row("REJECTED", { status: 461 }));
+    posts.push(received);
+    expect(await broadcasterProvider.send(await signedTx(), { timeoutMs: 10_000 })).toMatchObject({
+      outcome: "rejected",
+      byteIntrinsic: true,
+    });
+  });
+
+  it("a POST answered ACCEPTED straight away still waits for several nodes", async () => {
+    gets.push(NOT_FOUND, row("SEEN_ON_NETWORK"), row("SEEN_MULTIPLE_NODES"));
+    posts.push({ status: 202, body: { status: 202, txStatus: "ACCEPTED_BY_NETWORK" } });
+    expect(await broadcasterProvider.send(await signedTx(), { timeoutMs: 10_000 })).toMatchObject({
+      outcome: "live",
+    });
+  });
+
+  it("MINED or IMMUTABLE on the first GET → live with no POST", async () => {
+    for (const s of ["MINED", "IMMUTABLE"]) {
+      gets.push(row(s));
+      expect(await broadcasterProvider.send(await signedTx(), { timeoutMs: 10_000 })).toMatchObject(
+        { outcome: "live" }
+      );
+    }
+    expect(postsMade()).toBe(0);
   });
 });
 

@@ -29,6 +29,7 @@
 import type { ClassifiedBroadcast } from "@/lib/broadcast-outcome";
 import {
   BROADCASTER_PROVISIONAL,
+  BROADCASTER_UNSETTLED,
   type BroadcasterAnswer,
   classifyBroadcasterAnswer,
 } from "@/lib/broadcaster-outcome";
@@ -120,6 +121,22 @@ const NOT_ANSWERED = (description: string): Answer => ({
   description,
 });
 
+/** Accepted by one node / heard once, or still provisional: not done yet (step 6b). */
+const isUnsettled = (a: BroadcasterAnswer) => BROADCASTER_UNSETTLED.has(txStatusOf(a));
+/** A network node holds it (accepted / heard once), more than "the Broadcaster received it". */
+const isNodeHeld = (a: BroadcasterAnswer) =>
+  isUnsettled(a) && !BROADCASTER_PROVISIONAL.has(txStatusOf(a));
+
+/** "The network answers, this tx just isn't settled": held, NOT answered (never released). */
+const PROVISIONAL = (a: BroadcasterAnswer): Answer => ({
+  outcome: "indeterminate",
+  answered: false,
+  provisional: true,
+  competingTxs: [],
+  code: txStatusOf(a),
+  description: "not settled yet (waiting until seen by several nodes)",
+});
+
 async function run(
   _tx: BsvTx,
   txid: string,
@@ -137,14 +154,25 @@ async function run(
     (txStatusOf(first) === "REJECTED" && numericStatusOf(first) === 460) ||
     isNoVerdict(first);
   if (isNoVerdict(first)) noVerdict = classifyBroadcasterAnswer(first);
+  // Accepted by one node / heard once: not done. One GET only (no polling on a
+  // pass that didn't POST), so a stuck entry can't hold the wallet mutex.
+  if (!needsPost && isUnsettled(first)) return PROVISIONAL(first);
   if (!needsPost) return finish(first, txid, deadline, signal);
 
   // 2. POST once.
   if (left() <= 0) return noVerdict ?? NOT_ANSWERED("broadcaster: budget used before POST");
   const posted = await postTx(ef, signal);
   let last: BroadcasterAnswer = posted;
-  if (posted.httpStatus >= 200 && posted.httpStatus < 300 && isPending(posted)) {
-    // Poll until a real answer or the budget is gone.
+  // Did any answer in THIS call show a node holding it (accepted / seen once)?
+  // If so, a later 5xx / 404 / timeout must never fall back to an answer that
+  // could let the 24h bound release it.
+  let sawNodeHeld = isNodeHeld(posted);
+  if (
+    posted.httpStatus >= 200 &&
+    posted.httpStatus < 300 &&
+    (isPending(posted) || isUnsettled(posted))
+  ) {
+    // Poll (only after OUR POST) until settled or the budget is gone.
     for (let i = 0; ; i++) {
       const d = _timing.pollDelaysMs[Math.min(i, _timing.pollDelaysMs.length - 1)];
       if (left() <= d) break;
@@ -157,10 +185,25 @@ async function run(
         throw e;
       }
       last = g;
-      if (!isPending(g)) break;
+      if (isNodeHeld(g)) sawNodeHeld = true;
+      if (g.httpStatus !== 404 && !isUnsettled(g)) break;
     }
   }
+  // Still provisional / accepted by one node at the end: held, never released.
+  // This wins over a remembered "no network verdict" (a node holds it now).
+  if (isUnsettled(last)) return PROVISIONAL(last);
   const result = await finish(last, txid, deadline, signal);
+  // A node held it during this call and nothing final followed (a 5xx, a 404,
+  // a not-final REJECTED…): still held, never answered.
+  if (
+    sawNodeHeld &&
+    result.outcome !== "live" &&
+    result.outcome !== "already_known" &&
+    result.outcome !== "rejected" &&
+    result.outcome !== "conflict"
+  ) {
+    return PROVISIONAL(last);
+  }
   if (noVerdict && result.outcome !== "live" && result.outcome !== "already_known") {
     return noVerdict;
   }

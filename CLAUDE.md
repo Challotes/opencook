@@ -134,11 +134,14 @@ if (!requireIdentity() || !identity) return;   // opens SignInModal if locked, r
 - `scripts/release-send.mjs` — operator tool for a wedged server payment (`DATABASE_PATH=... node scripts/release-send.mjs [--txid X [--release]]`): dry run by default, lists unresolved entries, releases ONE pending/held entry only with `--txid` + `--release` (auto-acked), refuses live/confirmed; `--ack <txid> [--apply]` acknowledges a critical health alarm for one final entry. No key material. Runbook in its header + LAUNCH_CHECKLIST "Server send ledger". Tested in `release-send.integration.test.ts`.
 - `src/services/bsv/broadcast.ts` — the raw legacy-ARC call and test seam: `broadcastTx(tx)` = `tx.broadcast(new ARC(ARC_URL, {}))`, with `ARC_URL` pinned to GorillaPool instead of the SDK default (dynamic SDK import; it's in the browser bundle). Used by the ARC provider and by `boot-confirm`. No retry or wrapping here.
 - `src/services/bsv/broadcaster-client.ts` — raw BSV Broadcaster calls (`postTx` EF as text/plain, `getTx`), pinned to `BROADCASTER_URL` = the BSV Association's `arcade-us-1.bsvblockchain.tech` (one instance: state is per instance), with `credentials: "omit"`. Browser-safe. No retries.
-- `src/services/bsv/broadcaster-provider.ts` — `broadcasterProvider`, built and OFF (not returned by `activeProvider`, not imported by the app):
+- `src/services/bsv/broadcaster-provider.ts` — `broadcasterProvider`, selected only via `BSV_BROADCASTER_KINDS` (unset = never used), and never imported by browser code:
   - no EF → hand off to ARC;
-  - GET first; at most one POST per call; polling within the budget `(timeoutMs ?? 20s) − 1s`;
+  - GET first; at most one POST per call; polling (only after its own POST) within the budget `(timeoutMs ?? 20s) − 1s`;
+  - a payment is done only at SEEN_MULTIPLE_NODES / MINED / IMMUTABLE. Accepted-by-one-node or provisional → `indeterminate, provisional` (held, not answered, nothing recorded) (step 6b);
   - a non-intrinsic REJECTED → indeterminate (answered);
   - a 466 is followed only when this instance confirms the competitor.
+
+  The server resolver doesn't stop its pass on a provisional answer. After 15 min it asks WhatsOnChain (`isMinedOnWoc`) whether exactly that txid is in a block.
 
   Tested with a scripted fake Broadcaster. See DECISIONS "Broadcaster: a switch with the BSV Broadcaster ready but off".
 - `src/services/bsv/broadcast-provider.ts` — the broadcast provider interface (`send(tx, {timeoutMs}) → ClassifiedBroadcast` with a required `answered`), `arcProvider`, and `activeProvider(kind)`, which returns ARC for every kind until the BSV Broadcaster switch lands. In the browser bundle, so it never reads env or the DB. `send-flow.ts` `sendOnce(tx, {timeoutMs, kind})` calls it and keeps the deadline and never-throw rule. See DECISIONS "Broadcaster: a switch with the BSV Broadcaster ready but off".
