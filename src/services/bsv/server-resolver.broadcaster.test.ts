@@ -19,7 +19,12 @@ import type { ClassifiedBroadcast } from "@/lib/broadcast-outcome";
 import { db } from "@/lib/db";
 import { __resetProviderSelectionForTests, setProviderSelection } from "./broadcast-provider";
 import { serverLedgerFor } from "./server-ledger";
-import { __setResolverTimingForTests, isMinedOnWoc, resolveServerSends } from "./server-resolver";
+import {
+  __setResolverTimingForTests,
+  isMinedOnWoc,
+  resolveServerSends,
+  wocMinedState,
+} from "./server-resolver";
 import { __setWocDepsForTests } from "./woc-fetch";
 
 const KEY = PrivateKey.fromRandom();
@@ -212,5 +217,40 @@ describe("isMinedOnWoc", () => {
     wocBody = null; // 404
     expect(await isMinedOnWoc(txid)).toBe(false);
     expect(await isMinedOnWoc("not-a-txid")).toBe(false);
+  });
+});
+
+describe("wocMinedState (three-state plus mempool)", () => {
+  const txid = "ab".repeat(32);
+  it("mined / mempool / not_mined / unknown", async () => {
+    wocBody = { txid, blockheight: 900_000, confirmations: 1 };
+    expect(await wocMinedState(txid)).toBe("mined");
+    wocBody = { txid, blockheight: 0, confirmations: 0 };
+    expect(await wocMinedState(txid)).toBe("mempool");
+    wocBody = null; // 404
+    expect(await wocMinedState(txid)).toBe("not_mined");
+    wocBody = { txid: "cd".repeat(32), blockheight: 900_000, confirmations: 1 };
+    expect(await wocMinedState(txid)).toBe("unknown");
+    expect(await wocMinedState("not-a-txid")).toBe("unknown");
+  });
+
+  it("5xx after retries, a network error, or bad JSON → unknown", async () => {
+    __setWocDepsForTests({
+      sleep: async () => {},
+      fetch: (async () => new Response("busy", { status: 503 })) as never,
+    });
+    expect(await wocMinedState(txid)).toBe("unknown");
+    __setWocDepsForTests({
+      sleep: async () => {},
+      fetch: (async () => {
+        throw new TypeError("fetch failed");
+      }) as never,
+    });
+    expect(await wocMinedState(txid)).toBe("unknown");
+    __setWocDepsForTests({
+      sleep: async () => {},
+      fetch: (async () => new Response("{not json", { status: 200 })) as never,
+    });
+    expect(await wocMinedState(txid)).toBe("unknown");
   });
 });

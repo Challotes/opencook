@@ -147,7 +147,11 @@ The link-preview image is drawn in code (`src/app/opengraph-image.tsx`, `ImageRe
    - Nothing is stored or broadcast.
    - This should never happen, because every input carries its source tx.
    - Entries stored before this change all have EF too: only the theoretical fallback was removed.
-3. "Inputs spent" on an already-mined (ARC-sent) tx is never read as a conflict.
+3. ~~"Inputs spent" on an already-mined (ARC-sent) tx is never read as a conflict.~~ **DONE (2026-12-22):**
+   - **Evidence:** live probes showed the Broadcaster answers a re-sent mined tx with RECEIVED → ACCEPTED_BY_NETWORK. It was still ACCEPTED a day later, never MINED or REJECTED. With 6b that is provisional, so the WhatsOnChain check is the route to `live`.
+   - **Two gaps closed in `server-resolver.ts`:** (1) a Broadcaster answer that would count (a rejection, a conflict, "not final", no-verdict) is checked against WhatsOnChain at ANY age, not only after 15 min, so a mined tx is never finalised as rejected or "spent elsewhere"; (2) the check distinguishes mined / mempool / not_mined (WoC 404) / unknown (`wocMinedState`), and "unknown" or "mempool" never lets such an answer finalise or release a payment (it stays held, not answered).
+   - **Residual, accepted:** a WoC 404 for a tx that was mined seconds ago (WoC indexing lag), at the same moment the Broadcaster wrongly finalises it. Worst case: a duplicate post anchor (a few sats), or a free boost released unrecorded with the ALERT. No double payment, since the inputs are already spent on chain. A possible later guard: finalise only on a second 404 after backoff.
+   - **Proof:** `server-resolver.flip.test.ts` runs the real adapter over a scripted Broadcaster and WhatsOnChain (11 scenarios, including WhatsOnChain down for 24h+, already-live entries, and a free boost). 4 of them fail without the fix.
 4. Step 7 before any paid-boost kind.
 5. Shadow mode (step 8) and the operator canary (step 9).
 6. **Rollback:** move a kind back to ARC only when `/api/health` `sends` shows no pending or held server sends at all (the counts are not split by kind).

@@ -82,6 +82,14 @@
   - `client-boot.ts` `recordBeforeBroadcast` returns null ("nothing was sent").
   - Tests: wallet (no EF → nothing stored or sent, commit not run; stored EF round-trips to the txid) and client-boot ledger (no EF → error, empty ledger, no broadcast).
   - Unit 679, integration 116, lint, tsc, build.
+- Gate 2 pushed as deploy 15 (61423bf).
+- **Pre-flip gate 3 (an already-mined ARC tx is never finalised wrongly):**
+  - The analysis claimed it was already covered. The auditor found two gaps: (1) before 15 min a wrong conflict or rejection could finalise it; (2) if WhatsOnChain was down for 24h, "keep watching" answers could still release it.
+  - Fixed in `server-resolver.ts`: `wocMinedState` is three-state; any counting Broadcaster answer is checked at any age; "unknown" keeps it held, not answered.
+  - New `server-resolver.flip.test.ts` (11 scenarios, the real adapter over a scripted Broadcaster and WhatsOnChain). 4 fail without the fix (verified by reverting).
+  - Diff audited: SHIP. Its optional follow-up was applied: a WoC "mempool" answer is treated like "unknown" for counting answers. Tests were added for every `wocMinedState` state, mempool + 24h (held), and 404 + 24h (released by the normal bound).
+  - Residual (WoC 404 lag at the same moment as a wrong Broadcaster final answer) recorded in DECISIONS.
+  - Unit 694, integration 116, lint, tsc, build.
 
 ## 2026-12-21 — Safety track item 1: WhatsOnChain read retry
 

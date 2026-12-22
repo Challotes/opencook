@@ -59,33 +59,44 @@ const _timing = {
 };
 
 /**
- * Step 6b: is exactly this txid in a block, per WhatsOnChain? True only when
- * WoC returns the SAME txid with blockheight > 0 and confirmations >= 1 (a
- * mempool listing doesn't count). Never throws: any failure → false.
+ * Is exactly this txid in a block, per WhatsOnChain? (broadcaster steps 6b +
+ * gate 3). Three answers, so "couldn't tell" is never mistaken for "no":
+ *   "mined"      WoC returns the SAME txid with blockheight > 0 and ≥1 confirmation;
+ *   "mempool"    WoC has this txid but not in a block yet (it may still be mined);
+ *   "not_mined"  WoC answered: unknown tx (404);
+ *   "unknown"    WoC unreachable / busy after retries / unreadable / txid mismatch.
+ * Never throws.
  */
-export async function isMinedOnWoc(txid: string): Promise<boolean> {
-  if (!/^[0-9a-f]{64}$/.test(txid)) return false;
+export type WocMinedState = "mined" | "mempool" | "not_mined" | "unknown";
+export async function wocMinedState(txid: string): Promise<WocMinedState> {
+  if (!/^[0-9a-f]{64}$/.test(txid)) return "unknown";
   try {
     const res = await wocGetText(
       `https://api.whatsonchain.com/v1/bsv/main/tx/hash/${txid}`,
       "tx-info"
     );
-    if (!res.ok) return false;
+    if (res.status === 404) return "not_mined";
+    if (!res.ok) return "unknown";
     const d = JSON.parse(res.text) as {
       txid?: unknown;
       blockheight?: unknown;
       confirmations?: unknown;
     };
-    return (
-      d.txid === txid &&
+    if (d.txid !== txid) return "unknown";
+    const inBlock =
       typeof d.blockheight === "number" &&
       d.blockheight > 0 &&
       typeof d.confirmations === "number" &&
-      d.confirmations >= 1
-    );
+      d.confirmations >= 1;
+    return inBlock ? "mined" : "mempool";
   } catch {
-    return false;
+    return "unknown";
   }
+}
+
+/** True only when WhatsOnChain confirms this txid is in a block. */
+export async function isMinedOnWoc(txid: string): Promise<boolean> {
+  return (await wocMinedState(txid)) === "mined";
 }
 
 /** Test seam. */
@@ -162,25 +173,42 @@ async function resendPass(ledger: ServerLedger, attempted: Set<string>): Promise
       // Which service handled it: the answer's own label, else (a sendOnce
       // timeout has none) the one selected for this kind.
       const via = c.provider ?? activeProvider(e.kind).name;
-      // Step 6b: a Broadcaster payment that hasn't settled after 15 min may
-      // already be mined (its row can sit at ACCEPTED). Ask WhatsOnChain; a
-      // block height for exactly this txid makes it live (applied through the
-      // normal rules, so siblings are handled). Otherwise nothing changes.
-      if (
-        via === "broadcaster" &&
-        c.outcome !== "live" &&
-        c.outcome !== "already_known" &&
-        Date.now() - e.createdAt >= _timing.minedCheckAfterMs &&
-        (await isMinedOnWoc(e.txid))
-      ) {
-        c = {
-          outcome: "live",
-          answered: true,
-          provider: "broadcaster",
-          competingTxs: [],
-          code: "WOC_MINED",
-          description: "in a block (WhatsOnChain)",
-        };
+      // Broadcaster steps 6b + gate 3: a Broadcaster answer is checked against
+      // WhatsOnChain before it can decide anything final:
+      //  - an answer that would count (answered: rejected, conflict, "not final",
+      //    no-verdict) is checked at ANY age: an ARC-sent tx that is already
+      //    mined must never be finalised as rejected / "spent elsewhere";
+      //  - an unsettled (provisional) answer is checked once 15+ min old (the
+      //    Broadcaster may never report MINED for it).
+      // Mined → live through the normal rules. WoC couldn't tell → never let
+      // that answer finalise or release it: held, not answered.
+      if (via === "broadcaster" && c.outcome !== "live" && c.outcome !== "already_known") {
+        const wouldCount = c.answered === true;
+        const oldEnough = Date.now() - e.createdAt >= _timing.minedCheckAfterMs;
+        if (wouldCount || oldEnough) {
+          const w = await wocMinedState(e.txid);
+          if (w === "mined") {
+            c = {
+              outcome: "live",
+              answered: true,
+              provider: "broadcaster",
+              competingTxs: [],
+              code: "WOC_MINED",
+              description: "in a block (WhatsOnChain)",
+            };
+          } else if ((w === "unknown" || w === "mempool") && wouldCount) {
+            // Couldn't confirm it isn't (or won't be) mined: never let this
+            // answer finalise or release it.
+            c = {
+              outcome: "indeterminate",
+              answered: false,
+              provider: "broadcaster",
+              competingTxs: [],
+              code: c.code,
+              description: `kept: WhatsOnChain unreachable (${c.description})`.slice(0, 200),
+            };
+          }
+        }
       }
       // LOG-ONLY (F1 evidence): ARC answers only.
       if (via !== "broadcaster") recordArcClassified("server_send", c, "resolver_resend");
