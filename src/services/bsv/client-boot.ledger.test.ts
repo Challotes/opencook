@@ -146,6 +146,23 @@ afterEach(() => {
 });
 
 describe("client-boot + send ledger", () => {
+  it("no Extended Format → nothing stored, nothing sent (broadcaster pre-flip gate 2)", async () => {
+    const { cb, sl } = await loadModules();
+    addFunding(50_000);
+    const spy = vi.spyOn(Transaction.prototype, "toHexEF").mockImplementation(() => {
+      throw new Error("missing source tx");
+    });
+    try {
+      const r = await cb.clientSideBoot(WIF, ADDR, 1, SHARES, PRICE, undefined, undefined, "anon");
+      expect(r.status).toBe("error");
+      expect(r.error).toMatch(/nothing was sent/);
+      expect(sl.getSendLedger().all()).toHaveLength(0);
+      expect(broadcastTx).not.toHaveBeenCalled();
+    } finally {
+      spy.mockRestore();
+    }
+  });
+
   it("(a) boost 1 live, boost 2 orphan-held → boost 3 never touches boost 1's change and boost 2 is never rebuilt", async () => {
     const { cb, sl } = await loadModules();
     addFunding(50_000);
