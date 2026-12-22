@@ -107,6 +107,13 @@
   - Plan reviewed by the auditor (key and fund safety) and the BSV agent (scenario design, verified against the Broadcaster source); all changes adopted.
   - Smoke-tested in a scratch folder (status / no funds / refuses a repo folder / rejects a bad sweep address), and the scratch key was deleted.
   - Unit 721, integration 116, lint, tsc, build.
+  - Code audit before the run: six fixes applied.
+  - Run on mainnet: all 7 checks PASS. Pushed as deploy 17 (a98b0a9).
+- **Canary sweep fix (in progress):**
+  - WhatsOnChain kept listing a coin our unconfirmed fan-out had already spent. The sweep now skips coins that journaled canary txs spend, plus duplicates, and reads input ids from the input itself (an EF-parsed tx carries no whole source tx). Adds `--debug` (stack trace only).
+  - The preview is correct.
+- `--finish4` after the lock height: the same non-final tx went live (PASS), so all 8 checks pass. The leftover test money (999,496 sats) was returned to the funding address in a sweep that went live through the Broadcaster.
+- Next: PBKDF2 R2, then the features. The other small safety items will be fitted in between.
 
 ## 2026-12-21 — Safety track item 1: WhatsOnChain read retry
 

@@ -340,7 +340,34 @@ async function sweep(dest: string | undefined) {
     journal.parent && journal.child && !passed("3c child after parent")
       ? `${journal.parent.txid}:0`
       : null;
-  const coins = (await unspent()).filter((c) => `${c.tx_hash}:${c.tx_pos}` !== childCoin);
+  // WhatsOnChain can list a coin twice, and keeps listing a coin after one of
+  // OUR unconfirmed payments spent it. Drop duplicates and every coin a
+  // journaled canary tx already spends, or the sweep would be invalid.
+  const spentByUs = new Set<string>();
+  for (const step of [
+    journal.fanOut,
+    journal.nonFinal,
+    journal.b1,
+    journal.b2,
+    journal.parent,
+    journal.child,
+  ]) {
+    if (!step) continue;
+    for (const inp of txOf(step).inputs) {
+      spentByUs.add(
+        // A tx parsed from EF only carries its source OUTPUTS (not whole source
+        // txs), so the source txid must come from the input itself.
+        `${inp.sourceTXID}:${inp.sourceOutputIndex}`
+      );
+    }
+  }
+  const seenCoins = new Set<string>();
+  const coins = (await unspent()).filter((c) => {
+    const k = `${c.tx_hash}:${c.tx_pos}`;
+    if (k === childCoin || spentByUs.has(k) || seenCoins.has(k)) return false;
+    seenCoins.add(k);
+    return true;
+  });
   if (childCoin)
     console.log("Leaving the scenario-3 child's coin alone (it may still be retried).");
   if (coins.length === 0) {
@@ -371,5 +398,9 @@ async function main() {
 }
 main().catch((e) => {
   console.error(`canary error: ${e instanceof Error ? e.message : "unknown"}`);
+  // --debug: the stack trace (file/line only; never key material).
+  if (flag("--debug") && e instanceof Error && e.stack) {
+    console.error(e.stack.split("\n").slice(1, 8).join("\n"));
+  }
   process.exit(1);
 });
