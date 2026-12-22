@@ -169,6 +169,8 @@ The link-preview image is drawn in code (`src/app/opengraph-image.tsx`, `ImageRe
      - (2) The first spend was live. The second spend of the same coin came back `conflict` 466, naming exactly the first spend as the competitor (never live).
      - (3) The child sent before its parent was `held` at PENDING_RETRY (not answered). The parent went live, and then the child went live on its own.
    - Every rare answer the safety rules depend on behaved as designed, through the real adapter.
+   - (4b) Once the lock height passed, the SAME non-final tx was resent and went live (SEEN_MULTIPLE_NODES), so a 476 really does mean "not yet", never "lost".
+   - The test money came back to the funder with `--sweep --confirm`, which itself went live through the Broadcaster. The whole run cost under 600 sats in fees.
 6. **Rollback:** move a kind back to ARC only when `/api/health` `sends` shows no pending or held server sends at all (the counts are not split by kind).
 7. **Order:** `post_log` first, then `free_boot`.
 
