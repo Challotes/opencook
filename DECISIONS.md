@@ -82,7 +82,7 @@ Defence in depth: the server-funded boost's payout rows are merged to ONE row pe
 ## Build installs with `npm ci` (2026-12-21, plan audited)
 
 The Dockerfile installs with `npm ci` instead of `npm install`. The image now gets exactly the versions in `package-lock.json`, the ones we test and audit, and the build fails loudly if `package.json` and the lockfile disagree (so commit both together).
-- **Builder confirmed:** a Railway build log shows "load build definition from Dockerfile". The `railway.toml` `builder = "nixpacks"` / `buildCommand` lines are not used. They're left alone here and tidied as their own step, so this deploy changes one thing.
+- **Builder confirmed:** a Railway build log shows "load build definition from Dockerfile". The `railway.toml` `builder = "nixpacks"` / `buildCommand` lines were not used. They were left alone here and tidied as their own step (2026-12-22): `railway.toml` now says `builder = "DOCKERFILE"`, so the file matches what Railway really does.
 - **Checked before shipping:**
   - package.json and the lock root match;
   - the lock includes the Linux x64 glibc binaries (Next SWC, Tailwind oxide, lightningcss, sharp);
