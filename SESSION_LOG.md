@@ -90,6 +90,16 @@
   - Diff audited: SHIP. Its optional follow-up was applied: a WoC "mempool" answer is treated like "unknown" for counting answers. Tests were added for every `wocMinedState` state, mempool + 24h (held), and 404 + 24h (released by the normal bound).
   - Residual (WoC 404 lag at the same moment as a wrong Broadcaster final answer) recorded in DECISIONS.
   - Unit 694, integration 116, lint, tsc, build.
+- **Broadcaster step 8 (shadow mode, OFF by default):**
+  - New `broadcaster-shadow.ts` + tests, hooked after ARC accepts a server payment (`wallet.ts` sendInner, `server-resolver.ts` resendPass).
+  - The `/api/health` `broadcasterShadow` block; the `.env.example`, CLAUDE.md and LAUNCH_CHECKLIST "how to read it" notes.
+  - Plan audited (APPROVE WITH CHANGES, all adopted): throw-proof, EF checked before the adapter, de-dup, sanitized stats, a 429 pause, a hard cut-off.
+  - Diff audited: SHIP WITH FIXES (all low), applied:
+    - the cut-off timer is `unref`'d;
+    - a DECISIONS caveat (most answers come from the GET-first read);
+    - a CLAUDE.md key-file entry;
+    - tests for the resolver hook, de-dup eviction at 200, and the 32-key code cap.
+  - Unit 710, integration 116, lint, tsc, build. Not in the browser bundle.
 
 ## 2026-12-21 — Safety track item 1: WhatsOnChain read retry
 

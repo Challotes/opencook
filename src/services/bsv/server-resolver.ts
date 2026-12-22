@@ -32,6 +32,7 @@ import { processGlobal } from "@/lib/process-global";
 import { recordFreeBoot } from "@/services/fairness/boot-orchestrator";
 import { sweepOrphans } from "./anchor-sweep";
 import { activeProvider } from "./broadcast-provider";
+import { shadowAfterArcSuccess } from "./broadcaster-shadow";
 import { recordPostLog } from "./onchain";
 import { networkAnswered, sendOnce } from "./send-flow";
 import type { SendEntry } from "./send-ledger";
@@ -212,6 +213,8 @@ async function resendPass(ledger: ServerLedger, attempted: Set<string>): Promise
       }
       // LOG-ONLY (F1 evidence): ARC answers only.
       if (via !== "broadcaster") recordArcClassified("server_send", c, "resolver_resend");
+      // Step 8, shadow mode (OFF unless BSV_BROADCASTER_SHADOW): log-only, never awaited.
+      if (via !== "broadcaster") shadowAfterArcSuccess(tx, e.kind, c.outcome);
       sent++;
       const answered = networkAnswered(c);
       if (answered) attempted.add(e.txid);

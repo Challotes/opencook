@@ -27,6 +27,7 @@ import { type LockingScript, P2PKH, PrivateKey, SatoshisPerKilobyte, Transaction
 import { recordArcClassified } from "@/lib/arc-status-stats";
 import { processGlobal } from "@/lib/process-global";
 import { activeProvider } from "./broadcast-provider";
+import { shadowAfterArcSuccess } from "./broadcaster-shadow";
 import { sendWithOrphanResend } from "./send-flow";
 import { outpointKey, type SendEntry } from "./send-ledger";
 import { applyServerBroadcastConfig } from "./server-broadcast-config";
@@ -570,6 +571,10 @@ async function sendInner(
   if ((classified.provider ?? activeProvider(req.kind).name) !== "broadcaster") {
     recordArcClassified("server_send", classified, inPlaceResends > 0 ? "inplace_resend" : "first");
   }
+  // Step 8, shadow mode (OFF unless BSV_BROADCASTER_SHADOW): after ARC accepted
+  // it, hand the SAME tx to the Broadcaster in the background, log only.
+  // Never awaited, never throws.
+  if (classified.provider === "arc") shadowAfterArcSuccess(tx, req.kind, classified.outcome);
 
   // ── 5. Apply the shared outcome rules. ──
   let applied: ReturnType<ServerLedger["apply"]>;

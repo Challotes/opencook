@@ -27,9 +27,11 @@ vi.mock("./broadcast", () => ({ broadcastTx }));
 // The env reader is stubbed so a test can inject a provider selection directly
 // (the real one re-applies env on every send — env is the source of truth).
 vi.mock("./server-broadcast-config", () => ({ applyServerBroadcastConfig: vi.fn() }));
+vi.mock("./broadcaster-shadow", () => ({ shadowAfterArcSuccess: vi.fn() }));
 
 import { __resetArcStatusForTests, arcStatusSnapshot } from "@/lib/arc-status-stats";
 import { __resetProviderSelectionForTests, setProviderSelection } from "./broadcast-provider";
+import { shadowAfterArcSuccess } from "./broadcaster-shadow";
 import { outpointKey } from "./send-ledger";
 import { applyServerBroadcastConfig } from "./server-broadcast-config";
 import { __setServerLedgerForTests, ServerLedger } from "./server-ledger";
@@ -473,6 +475,27 @@ describe("WhatsOnChain busy (429 / 5xx): bounded retry on reads only", () => {
       reason: "source_unavailable",
     });
     expect(broadcastTx).not.toHaveBeenCalled();
+  });
+});
+
+describe("shadow mode hook (step 8)", () => {
+  it("called once, with the signed tx, after ARC accepts; not on a held answer", async () => {
+    vi.mocked(shadowAfterArcSuccess).mockClear();
+    addFunding(10_000);
+    addFunding(11_000);
+    broadcastTx.mockResolvedValueOnce(SUCCESS);
+    const r = await sendPayment(req({ postId: 1 }));
+    expect(shadowAfterArcSuccess).toHaveBeenCalledTimes(1);
+    const [tx, kind, outcome] = vi.mocked(shadowAfterArcSuccess).mock.calls[0];
+    expect((tx as Transaction).id("hex")).toBe((r as { txid: string }).txid);
+    expect(kind).toBe("free_boot");
+    expect(outcome).toBe("live");
+
+    vi.mocked(shadowAfterArcSuccess).mockClear();
+    broadcastTx.mockResolvedValue(ORPHAN);
+    await sendPayment(req({ postId: 2 }));
+    expect(shadowAfterArcSuccess).toHaveBeenCalledTimes(1);
+    expect(vi.mocked(shadowAfterArcSuccess).mock.calls[0][2]).toBe("held"); // ignored by the shadow (not accepted)
   });
 });
 
