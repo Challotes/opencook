@@ -113,7 +113,17 @@
   - WhatsOnChain kept listing a coin our unconfirmed fan-out had already spent. The sweep now skips coins that journaled canary txs spend, plus duplicates, and reads input ids from the input itself (an EF-parsed tx carries no whole source tx). Adds `--debug` (stack trace only).
   - The preview is correct.
 - `--finish4` after the lock height: the same non-final tx went live (PASS), so all 8 checks pass. The leftover test money (999,496 sats) was returned to the funding address in a sweep that went live through the Broadcaster.
-- Next: PBKDF2 R2, then the features. The other small safety items will be fitted in between.
+- The owner decided to finish everything possible before the features. Items checked against the code:
+  - The `posts.content_id` index moves to the share feature.
+  - PBKDF2 R2 is date-gated to about 2026-12-30.
+- **Credit:** `attribution-audit.sh` against openbook flagged our b53cab0 (patch-identical to their 556265e). A late-credit commit (`Credit-for` + `Based-on` + `Co-authored-by`) brings the audit to FLAG 0.
+- **railway.toml:** `builder = "DOCKERFILE"` replaces the dead nixpacks/buildCommand lines, plus a note that CMD and startCommand both stay `npm start`. Reviewed by the devops agent; no behaviour change.
+- **Recovery-file fix** (`backup-template.ts` `jsonForScript`): the data is now embedded with `<`, `/`, U+2028 and U+2029 escaped. Two hints used to break files:
+  - `</script>` killed the file's offline unlock and rendered the rest as HTML;
+  - `}; // @BACKUP_DATA_END` made OpenCook's own Restore fail.
+
+  The parsed data is identical, fileVersion stays 1, and old files are unchanged. 12 new tests (`backup-template.escape.test.ts`); 7 of them fail on the old code. Plan and diff each auditor-reviewed. Unit 733, integration 116, lint, tsc, build.
+- Next: PBKDF2 R2 plan + phone speed-test page (ships ~2026-12-30); Node upgrade; then the features.
 
 ## 2026-12-21 — Safety track item 1: WhatsOnChain read retry
 
