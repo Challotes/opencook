@@ -57,6 +57,18 @@ export const BROADCASTER_ACCEPTED: ReadonlySet<string> = new Set([
   "IMMUTABLE",
 ]);
 
+/**
+ * Not settled yet: provisional, or accepted by ONE node / heard once
+ * (ACCEPTED_BY_NETWORK, SEEN_ON_NETWORK). The classifier still maps the
+ * accepted ones to `live` (a pure mapping); the adapter (step 6b) only treats a
+ * payment as done at SEEN_MULTIPLE_NODES / MINED / IMMUTABLE.
+ */
+export const BROADCASTER_UNSETTLED: ReadonlySet<string> = new Set([
+  ...BROADCASTER_PROVISIONAL,
+  "ACCEPTED_BY_NETWORK",
+  "SEEN_ON_NETWORK",
+]);
+
 /** Rejection codes about the tx bytes themselves (hold forever). */
 const INTRINSIC_CODES = new Set([461, 463, 464]);
 /** Rejection codes that depend on time or policy (H2 keeps coins after a non-answer). */

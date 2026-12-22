@@ -26,6 +26,7 @@
 import { type LockingScript, P2PKH, PrivateKey, SatoshisPerKilobyte, Transaction } from "@bsv/sdk";
 import { recordArcClassified } from "@/lib/arc-status-stats";
 import { processGlobal } from "@/lib/process-global";
+import { activeProvider } from "./broadcast-provider";
 import { sendWithOrphanResend } from "./send-flow";
 import { outpointKey, type SendEntry } from "./send-ledger";
 import { applyServerBroadcastConfig } from "./server-broadcast-config";
@@ -556,7 +557,7 @@ async function sendInner(
   // LOG-ONLY (F1 evidence): ARC's txStatus on a success. Every earlier send in
   // the loop above was `held` (never a success), so this final answer is the
   // only success it can see. Never throws; changes nothing below.
-  if (classified.provider !== "broadcaster") {
+  if ((classified.provider ?? activeProvider(req.kind).name) !== "broadcaster") {
     recordArcClassified("server_send", classified, inPlaceResends > 0 ? "inplace_resend" : "first");
   }
 

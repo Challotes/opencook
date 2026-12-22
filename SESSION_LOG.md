@@ -53,6 +53,29 @@
   - `/api/health` `broadcaster` block + a non-critical `broadcaster_config_invalid`.
   - The full pre-flip gate list is in DECISIONS, with a "leave UNSET" section in LAUNCH_CHECKLIST.
   - Plan audited (APPROVE WITH CHANGES, adopted). Unit 659, integration 116, lint, tsc, build. The browser bundle still has no adapter code.
+- Steps 4, 5, 5b and 6 pushed as deploy 13 (ddaba48). Health `broadcaster` shows "arc" for every kind.
+
+## 2026-12-22 — Broadcaster step 6b (settled before recorded)
+
+- **Category:** money path (when a payment counts as done), Broadcaster only, inert while `BSV_BROADCASTER_KINDS` is unset.
+- `broadcaster-outcome.ts`: `BROADCASTER_UNSETTLED`.
+- `broadcast-outcome.ts`: `provisional?: true`.
+- `broadcaster-provider.ts`:
+  - ACCEPTED/SEEN aren't final; it polls only after its own POST until SEEN_MULTIPLE_NODES / MINED / IMMUTABLE, else returns provisional (held, not answered);
+  - a GET-first accepted row → provisional after one GET;
+  - provisional wins over a remembered no-verdict.
+- `server-resolver.ts`:
+  - a provisional answer doesn't stop the pass;
+  - `isMinedOnWoc` + a 15-min check makes a mined Broadcaster entry live through `apply`.
+- **Tests:** adapter fixtures updated for the new rule (their "accepted = live" assumption was the bug being fixed), plus new 6b cases and a new `server-resolver.broadcaster.test.ts`. ARC tests untouched.
+- Plan audited (APPROVE WITH CHANGES, adopted). The browser bundle has no adapter code.
+- **Diff audited: SHIP WITH FIXES, all applied:**
+  - once a node held it in the call, a later 5xx/404/not-final REJECTED stays provisional (it was an early-release path);
+  - a 20s resend-pass budget;
+  - the provider for counters and the WoC check falls back to the kind's selection when an answer has no label.
+  - New tests for each.
+- Unit 676, integration 116, lint, tsc, build.
+- Closes pre-flip gate 1. The release runbook already says to release only if the explorer has never seen the tx.
 
 ## 2026-12-21 — Safety track item 1: WhatsOnChain read retry
 

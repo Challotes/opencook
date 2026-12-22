@@ -76,6 +76,13 @@ export interface ClassifiedBroadcast {
    * Any copy that changes `outcome` must drop or recompute it.
    */
   answered?: boolean;
+  /**
+   * The network IS answering, but this tx is not settled yet (BSV Broadcaster:
+   * received / accepted by one node, not yet seen by several). Always with
+   * answered:false. Read ONLY by the server resolver's stop-the-pass rule; never
+   * by networkAnswered or expiry. ARC never sets it.
+   */
+  provisional?: true;
   /** Which service actually answered (set by the providers; absent = legacy ARC path). */
   provider?: "arc" | "broadcaster";
 }

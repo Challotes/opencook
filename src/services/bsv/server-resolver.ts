@@ -31,12 +31,14 @@ import { db as defaultDb } from "@/lib/db";
 import { processGlobal } from "@/lib/process-global";
 import { recordFreeBoot } from "@/services/fairness/boot-orchestrator";
 import { sweepOrphans } from "./anchor-sweep";
+import { activeProvider } from "./broadcast-provider";
 import { recordPostLog } from "./onchain";
 import { networkAnswered, sendOnce } from "./send-flow";
 import type { SendEntry } from "./send-ledger";
 import { applyServerBroadcastConfig } from "./server-broadcast-config";
 import { type ServerLedger, serverLedgerFor } from "./server-ledger";
 import { isServerSpendDisabled, withWalletMutex } from "./wallet";
+import { wocGetText } from "./woc-fetch";
 
 type DB = ServerLedger["db"];
 
@@ -46,7 +48,45 @@ const _timing = {
   baseBackoffMs: 15_000,
   maxBackoffMs: 5 * 60_000,
   retentionEveryMs: 60 * 60_000,
+  /** Step 6b: ask WhatsOnChain about an unsettled Broadcaster payment this old. */
+  minedCheckAfterMs: 15 * 60_000,
+  /**
+   * Step 6b: stop starting new resends once a pass has run this long. A pass
+   * holds the wallet mutex, and with provisional answers it no longer stops
+   * early, so a slow Broadcaster could otherwise hold it for ~3 × (15s + 10s).
+   */
+  passBudgetMs: 20_000,
 };
+
+/**
+ * Step 6b: is exactly this txid in a block, per WhatsOnChain? True only when
+ * WoC returns the SAME txid with blockheight > 0 and confirmations >= 1 (a
+ * mempool listing doesn't count). Never throws: any failure → false.
+ */
+export async function isMinedOnWoc(txid: string): Promise<boolean> {
+  if (!/^[0-9a-f]{64}$/.test(txid)) return false;
+  try {
+    const res = await wocGetText(
+      `https://api.whatsonchain.com/v1/bsv/main/tx/hash/${txid}`,
+      "tx-info"
+    );
+    if (!res.ok) return false;
+    const d = JSON.parse(res.text) as {
+      txid?: unknown;
+      blockheight?: unknown;
+      confirmations?: unknown;
+    };
+    return (
+      d.txid === txid &&
+      typeof d.blockheight === "number" &&
+      d.blockheight > 0 &&
+      typeof d.confirmations === "number" &&
+      d.confirmations >= 1
+    );
+  } catch {
+    return false;
+  }
+}
 
 /** Test seam. */
 export function __setResolverTimingForTests(t: Partial<typeof _timing>): void {
@@ -100,7 +140,9 @@ async function resendPass(ledger: ServerLedger, attempted: Set<string>): Promise
       .sort((a, b) => a.createdAt - b.createdAt)
       .slice(0, _timing.maxResendsPerPass);
     let sent = 0;
+    const passStart = Date.now();
     for (const d of due) {
+      if (Date.now() - passStart >= _timing.passBudgetMs) break;
       // Re-read under the mutex: an inline send may have just resolved it.
       const e = ledger.get(d.txid);
       if (!e || !(e.state === "pending" || e.state === "held")) continue;
@@ -116,9 +158,32 @@ async function resendPass(ledger: ServerLedger, attempted: Set<string>): Promise
       // A `pending` entry found here was sent but its answer never applied
       // (crash mid-send) — that counts as a non-answer (H2).
       if (e.state === "pending" && !e.hadNonAnswer) ledger.update(e.txid, { hadNonAnswer: true });
-      const c = await sendOnce(tx, { timeoutMs: _timing.resendTimeoutMs, kind: e.kind });
+      let c = await sendOnce(tx, { timeoutMs: _timing.resendTimeoutMs, kind: e.kind });
+      // Which service handled it: the answer's own label, else (a sendOnce
+      // timeout has none) the one selected for this kind.
+      const via = c.provider ?? activeProvider(e.kind).name;
+      // Step 6b: a Broadcaster payment that hasn't settled after 15 min may
+      // already be mined (its row can sit at ACCEPTED). Ask WhatsOnChain; a
+      // block height for exactly this txid makes it live (applied through the
+      // normal rules, so siblings are handled). Otherwise nothing changes.
+      if (
+        via === "broadcaster" &&
+        c.outcome !== "live" &&
+        c.outcome !== "already_known" &&
+        Date.now() - e.createdAt >= _timing.minedCheckAfterMs &&
+        (await isMinedOnWoc(e.txid))
+      ) {
+        c = {
+          outcome: "live",
+          answered: true,
+          provider: "broadcaster",
+          competingTxs: [],
+          code: "WOC_MINED",
+          description: "in a block (WhatsOnChain)",
+        };
+      }
       // LOG-ONLY (F1 evidence): ARC answers only.
-      if (c.provider !== "broadcaster") recordArcClassified("server_send", c, "resolver_resend");
+      if (via !== "broadcaster") recordArcClassified("server_send", c, "resolver_resend");
       sent++;
       const answered = networkAnswered(c);
       if (answered) attempted.add(e.txid);
@@ -129,7 +194,10 @@ async function resendPass(ledger: ServerLedger, attempted: Set<string>): Promise
         const delay = Math.min(_timing.baseBackoffMs * 2 ** (n - 1), _timing.maxBackoffMs);
         ledger.update(e.txid, { sendFailures: n, nextSendAt: Date.now() + delay });
       }
-      if (!answered) break; // ARC unreachable / timing out — don't burn the pass
+      // ARC/Broadcaster unreachable / timing out — don't burn the pass. A
+      // provisional answer (the network answered; the tx isn't settled) is not
+      // that, so the other due entries still get their turn.
+      if (!answered && !c.provisional) break;
     }
     return sent;
   });
