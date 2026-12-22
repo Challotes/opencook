@@ -100,6 +100,13 @@
     - a CLAUDE.md key-file entry;
     - tests for the resolver hook, de-dup eviction at 200, and the 32-key code cap.
   - Unit 710, integration 116, lint, tsc, build. Not in the browser bundle.
+- Gate 3 + shadow mode pushed as deploy 16 (32b925a). The owner set `BSV_BROADCASTER_SHADOW=1`; the first shadow results were 2/2 live (SEEN_MULTIPLE_NODES, ~4.7s), with no rejections or errors.
+- **Broadcaster step 9 (canary):**
+  - New `scripts/broadcaster-canary.mts` + `src/services/bsv/canary-tx.ts` (builders, money guards, key-folder and address checks) + tests (incl. "the script never references the server key or env files").
+  - `.gitignore` gains `*.wif` and `.opencook-canary/`.
+  - Plan reviewed by the auditor (key and fund safety) and the BSV agent (scenario design, verified against the Broadcaster source); all changes adopted.
+  - Smoke-tested in a scratch folder (status / no funds / refuses a repo folder / rejects a bad sweep address), and the scratch key was deleted.
+  - Unit 721, integration 116, lint, tsc, build.
 
 ## 2026-12-21 — Safety track item 1: WhatsOnChain read retry
 

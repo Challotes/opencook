@@ -159,7 +159,16 @@ The link-preview image is drawn in code (`src/app/opengraph-image.tsx`, `ImageRe
    - skips a kind already on the Broadcaster, browser kinds, and a tx without EF (no hidden second ARC send);
    - at most 3 in flight, a 25s hard cut-off each, a 10-minute pause after any 429, a capped de-dup set;
    - stats are sanitized (codes A-Z0-9_ only; no txids, addresses or free text; minute-rounded times; ms rounded to 100);
-   - **What it proves:** whether the Broadcaster sees our real payments as settled (SEEN_MULTIPLE_NODES), and whether it ever rejects or flags a tx ARC accepted (a red flag before any flip). Caveat: ARC has usually relayed the tx before the shadow runs, so most answers come from the adapter's GET-first read, not a POST plus polling. The timings show how fast the Broadcaster *learns of* our tx, not how fast a POST through it settles. **What it can't prove:** PENDING_RETRY, a real 466, no-verdict, 476; those are the canary's job. The canary (step 9) is still to do.
+   - **What it proves:** whether the Broadcaster sees our real payments as settled (SEEN_MULTIPLE_NODES), and whether it ever rejects or flags a tx ARC accepted (a red flag before any flip). Caveat: ARC has usually relayed the tx before the shadow runs, so most answers come from the adapter's GET-first read, not a POST plus polling. The timings show how fast the Broadcaster *learns of* our tx, not how fast a POST through it settles. **What it can't prove:** PENDING_RETRY, a real 466, no-verdict, 476; those are the canary's job. **The canary (step 9) is BUILT (2026-12-22):** `scripts/broadcaster-canary.mts` (pure builders and guards in `src/services/bsv/canary-tx.ts`).
+   - It uses a throwaway key, created once in `<home>/.opencook-canary` (never inside the repo or OneDrive, never overwritten, never printed). Every tx pays only that address, with the fee capped at 2,000 sats, and each step is journaled before sending.
+   - Through the REAL adapter it runs: (1) a fan-out; (4) a non-final tx → 476 / not answered; (2) a double spend, where the second must never be live; (3) a child before its parent → held, then live once the parent lands.
+   - `--sweep` returns what's left (preview first, `--confirm` to send).
+   - **Run on mainnet 2026-12-22: ALL PASS.**
+     - (1) The fan-out was live at SEEN_MULTIPLE_NODES.
+     - (4) The non-final tx was refused with 476 → indeterminate, not answered.
+     - (2) The first spend was live. The second spend of the same coin came back `conflict` 466, naming exactly the first spend as the competitor (never live).
+     - (3) The child sent before its parent was `held` at PENDING_RETRY (not answered). The parent went live, and then the child went live on its own.
+   - Every rare answer the safety rules depend on behaved as designed, through the real adapter.
 6. **Rollback:** move a kind back to ARC only when `/api/health` `sends` shows no pending or held server sends at all (the counts are not split by kind).
 7. **Order:** `post_log` first, then `free_boot`.
 

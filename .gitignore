@@ -56,4 +56,9 @@ seed/genesis.db-shm
 # claude code local config
 .claude/
 
+# Broadcaster canary throwaway key + journal (kept outside the repo by the
+# script; this is only a backstop)
+*.wif
+.opencook-canary/
+
 certificates
