@@ -4,6 +4,7 @@ import { db } from "@/lib/db";
 import { rateLimit } from "@/lib/rate-limit";
 import { dailySpendStatus } from "@/lib/server-spend-budget";
 import { pendingAnchorCount } from "@/services/bsv/anchor-sweep";
+import { type ShadowSnapshot, shadowSnapshot } from "@/services/bsv/broadcaster-shadow";
 import { serverBroadcastConfig } from "@/services/bsv/server-broadcast-config";
 import { serverLedgerFor } from "@/services/bsv/server-ledger";
 import { getServerAddress, getWalletBalances, isServerSpendDisabled } from "@/services/bsv/wallet";
@@ -81,6 +82,12 @@ interface HealthSnapshot {
     kinds: Record<"post_log" | "free_boot" | "boot" | "consolidation", "arc" | "broadcaster">;
     invalid: string[];
   };
+  /**
+   * LOG-ONLY (broadcaster step 8, env BSV_BROADCASTER_SHADOW): how the BSV
+   * Broadcaster answered the same server payments ARC accepted. Raises no
+   * issue, never affects `ok`. No txids or addresses. Resets on deploy.
+   */
+  broadcasterShadow: ShadowSnapshot;
 }
 
 let cached: { snap: HealthSnapshot; at: number } | null = null;
@@ -194,6 +201,7 @@ async function buildSnapshot(): Promise<HealthSnapshot> {
       },
       invalid: broadcastCfg.invalid,
     },
+    broadcasterShadow: shadowSnapshot(),
   };
 }
 

@@ -148,6 +148,16 @@ Goal: prove the deploy MECHANICS with no real domain, no funded key, a junk DB. 
 - After any deploy, check that `/api/health` `broadcaster.kinds` shows `"arc"` for every kind and that `broadcaster_config_invalid` is absent.
 - When the gates are done: flip `post_log` first, then `free_boot`. To go back to ARC, first check that `/api/health` `sends` shows no pending or held server sends at all.
 
+### Shadow mode (`BSV_BROADCASTER_SHADOW`) — safe to turn on, log-only
+
+- To start collecting evidence: set `BSV_BROADCASTER_SHADOW=1` on Railway. It restarts the service; no backup is needed for the env change itself.
+- Watch `/api/health` `broadcasterShadow` over a few days of normal posts and free boosts:
+  - **Good signs:** mostly `byOutcome.live` (reached SEEN_MULTIPLE_NODES), a few `provisional` (settling), `avgMs` in seconds.
+  - **Red flags:** any `rejected`, `conflict` or `error`. Investigate them before any flip.
+  - A non-zero `rateLimited` means the Broadcaster is limiting our server: shadowing pauses itself for 10 minutes.
+- The counts reset on every deploy (like `arcStatus`), so note them down before each push.
+- Turn it off by removing the variable (and restarting).
+
 ## Server send ledger (Batch C) — deploy steps + operator runbook
 
 > **LIVE since 2026-12-16** (two audit rounds; deployed and phone-tested). The before/after boxes below were not re-ticked one by one. Keep them as the procedure for any future deploy that changes the server wallet. The runbook further down is the permanent part.

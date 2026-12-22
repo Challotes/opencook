@@ -63,6 +63,7 @@ describe("health route — integration", () => {
       invalid: [],
     });
     expect(body.issues).not.toContain("broadcaster_config_invalid");
+    expect(body.broadcasterShadow).toMatchObject({ enabled: false, sent: 0 });
   });
 
   it("broadcaster block: only server kinds move; bad tokens are a NON-critical, sanitized issue", async () => {

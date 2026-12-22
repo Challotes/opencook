@@ -14,6 +14,8 @@ vi.hoisted(() => {
 const { broadcastTx } = vi.hoisted(() => ({ broadcastTx: vi.fn() }));
 vi.mock("./broadcast", () => ({ broadcastTx }));
 vi.mock("./server-broadcast-config", () => ({ applyServerBroadcastConfig: vi.fn() }));
+const { shadowAfterArcSuccess } = vi.hoisted(() => ({ shadowAfterArcSuccess: vi.fn() }));
+vi.mock("./broadcaster-shadow", () => ({ shadowAfterArcSuccess }));
 
 import type { ClassifiedBroadcast } from "@/lib/broadcast-outcome";
 import { db } from "@/lib/db";
@@ -192,6 +194,26 @@ describe("resolver + Broadcaster (step 6b)", () => {
     ]);
     await resolveServerSends(db);
     expect(serverLedgerFor(db).get(txid)?.state).toBe("held");
+  });
+
+  it("shadow hook: an ARC resend that goes live is shadowed with the same tx; a Broadcaster answer never is", async () => {
+    shadowAfterArcSuccess.mockClear();
+    const txid = await heldPostLog(Date.now() - 1_000);
+    broadcastTx.mockResolvedValueOnce({ status: "success", txid: "", message: "SEEN_ON_NETWORK" });
+    await resolveServerSends(db); // no selection → ARC
+    expect(shadowAfterArcSuccess).toHaveBeenCalledTimes(1);
+    const [tx, kind, outcome] = shadowAfterArcSuccess.mock.calls[0];
+    expect((tx as { id: (e: string) => string }).id("hex")).toBe(txid);
+    expect(kind).toBe("post_log");
+    expect(outcome).toBe("live");
+
+    shadowAfterArcSuccess.mockClear();
+    await heldPostLog(Date.now() - 1_000);
+    setProviderSelection({ name: "broadcaster", send: vi.fn(async () => provisional) } as never, [
+      "post_log",
+    ]);
+    await resolveServerSends(db);
+    expect(shadowAfterArcSuccess).not.toHaveBeenCalled();
   });
 
   it("an ARC answer never triggers the WhatsOnChain check", async () => {

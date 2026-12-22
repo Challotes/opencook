@@ -153,7 +153,13 @@ The link-preview image is drawn in code (`src/app/opengraph-image.tsx`, `ImageRe
    - **Residual, accepted:** a WoC 404 for a tx that was mined seconds ago (WoC indexing lag), at the same moment the Broadcaster wrongly finalises it. Worst case: a duplicate post anchor (a few sats), or a free boost released unrecorded with the ALERT. No double payment, since the inputs are already spent on chain. A possible later guard: finalise only on a second 404 after backoff.
    - **Proof:** `server-resolver.flip.test.ts` runs the real adapter over a scripted Broadcaster and WhatsOnChain (11 scenarios, including WhatsOnChain down for 24h+, already-live entries, and a free boost). 4 of them fail without the fix.
 4. Step 7 before any paid-boost kind.
-5. Shadow mode (step 8) and the operator canary (step 9).
+5. Shadow mode (step 8) and the operator canary (step 9). **Shadow mode is BUILT (2026-12-22), OFF until env `BSV_BROADCASTER_SHADOW=1`:**
+   - after legacy ARC accepts a server payment (post_log / free_boot), `broadcaster-shadow.ts` hands the SAME tx to the Broadcaster adapter in the background and only counts its answer (`/api/health` `broadcasterShadow`);
+   - same bytes, so no double payment; never touches the ledger; never awaited; can't throw or leave an unhandled rejection;
+   - skips a kind already on the Broadcaster, browser kinds, and a tx without EF (no hidden second ARC send);
+   - at most 3 in flight, a 25s hard cut-off each, a 10-minute pause after any 429, a capped de-dup set;
+   - stats are sanitized (codes A-Z0-9_ only; no txids, addresses or free text; minute-rounded times; ms rounded to 100);
+   - **What it proves:** whether the Broadcaster sees our real payments as settled (SEEN_MULTIPLE_NODES), and whether it ever rejects or flags a tx ARC accepted (a red flag before any flip). Caveat: ARC has usually relayed the tx before the shadow runs, so most answers come from the adapter's GET-first read, not a POST plus polling. The timings show how fast the Broadcaster *learns of* our tx, not how fast a POST through it settles. **What it can't prove:** PENDING_RETRY, a real 466, no-verdict, 476; those are the canary's job. The canary (step 9) is still to do.
 6. **Rollback:** move a kind back to ARC only when `/api/health` `sends` shows no pending or held server sends at all (the counts are not split by kind).
 7. **Order:** `post_log` first, then `free_boot`.
 
