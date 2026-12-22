@@ -141,7 +141,7 @@ if (!requireIdentity() || !identity) return;   // opens SignInModal if locked, r
   - a non-intrinsic REJECTED → indeterminate (answered);
   - a 466 is followed only when this instance confirms the competitor.
 
-  The server resolver doesn't stop its pass on a provisional answer. After 15 min it asks WhatsOnChain (`isMinedOnWoc`) whether exactly that txid is in a block.
+  The server resolver doesn't stop its pass on a provisional answer. It asks WhatsOnChain (`wocMinedState`: mined / mempool / not_mined / unknown) whether exactly that txid is in a block: for an unsettled entry once 15+ min old, and for any Broadcaster answer that would count (a rejection, a conflict, "not final", no-verdict) at any age. "Mined" makes it live through the normal rules. "Unknown" or "mempool" never lets an answer finalise or release it (pre-flip gate 3).
 
   Tested with a scripted fake Broadcaster. See DECISIONS "Broadcaster: a switch with the BSV Broadcaster ready but off".
 - `src/services/bsv/broadcast-provider.ts` — the broadcast provider interface (`send(tx, {timeoutMs}) → ClassifiedBroadcast` with a required `answered`), `arcProvider`, and `activeProvider(kind)`, which returns ARC for every kind until the BSV Broadcaster switch lands. In the browser bundle, so it never reads env or the DB. `send-flow.ts` `sendOnce(tx, {timeoutMs, kind})` calls it and keeps the deadline and never-throw rule. See DECISIONS "Broadcaster: a switch with the BSV Broadcaster ready but off".
