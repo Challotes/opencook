@@ -482,11 +482,16 @@ function recordBeforeBroadcast(args: {
 }): SendEntry | null {
   const { tx, address, kind, inputs, changeIndex, postId, confirm } = args;
   const txid = tx.id("hex") as string;
-  let ef: string | undefined;
+  // Every stored payment carries Extended Format (DECISIONS broadcaster
+  // pre-flip gate 2). Every input has its source tx here, so this should never
+  // fail; if it does, nothing is stored and nothing is sent (caller shows
+  // "nothing was sent").
+  let ef: string;
   try {
     ef = tx.toHexEF();
-  } catch {
-    ef = undefined; // every input has a sourceTransaction here, so this shouldn't happen
+  } catch (e) {
+    console.error("[send-ledger] could not build Extended Format — NOT broadcasting:", e);
+    return null;
   }
   const changeSats = changeIndex === null ? 0 : (tx.outputs[changeIndex]?.satoshis ?? 0);
   try {

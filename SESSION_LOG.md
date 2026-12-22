@@ -76,6 +76,12 @@
   - New tests for each.
 - Unit 676, integration 116, lint, tsc, build.
 - Closes pre-flip gate 1. The release runbook already says to release only if the explorer has never seen the tx.
+- 6b pushed as deploy 14 (f04f24e). The owner's post, free boost and paid boost all worked. The ARC tally is 7 strong / 3 weak; all 3 weak answers are boot-confirm's re-broadcast of a paid boost answering "STORED".
+- **Pre-flip gate 2 (EF always stored):**
+  - `wallet.ts` returns `not_sent: build_failed` if `toHexEF()` fails, before the ledger transaction / commit.
+  - `client-boot.ts` `recordBeforeBroadcast` returns null ("nothing was sent").
+  - Tests: wallet (no EF → nothing stored or sent, commit not run; stored EF round-trips to the txid) and client-boot ledger (no EF → error, empty ledger, no broadcast).
+  - Unit 679, integration 116, lint, tsc, build.
 
 ## 2026-12-21 — Safety track item 1: WhatsOnChain read retry
 

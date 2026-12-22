@@ -141,7 +141,12 @@ The link-preview image is drawn in code (`src/app/opengraph-image.tsx`, `ImageRe
    - `ClassifiedBroadcast.provisional` is read ONLY by the server resolver's stop-the-pass rule (`if (!answered && !c.provisional) break`), so one slow entry doesn't starve the rest. ARC never sets it.
    - Server-only: a Broadcaster entry still unsettled after 15 min is made live through the normal `apply` only if WhatsOnChain shows exactly that txid with a block height and ≥1 confirmation (`isMinedOnWoc`).
    - A post-record check was rejected (it would need backwards state moves).
-2. The wallet and client-boot refuse to store a payment without EF.
+2. ~~The wallet and client-boot refuse to store a payment without EF.~~ **DONE (2026-12-22):**
+   - If `toHexEF()` fails, `sendPayment` returns `not_sent: build_failed ("no Extended Format")` BEFORE the ledger transaction, so the caller's commit never runs (no grant consumed).
+   - The browser's `recordBeforeBroadcast` returns null, so the boost fails with nothing sent: the error is logged and the user sees the generic "tap to retry", the same as a ledger-write failure.
+   - Nothing is stored or broadcast.
+   - This should never happen, because every input carries its source tx.
+   - Entries stored before this change all have EF too: only the theoretical fallback was removed.
 3. "Inputs spent" on an already-mined (ARC-sent) tx is never read as a conflict.
 4. Step 7 before any paid-boost kind.
 5. Shadow mode (step 8) and the operator canary (step 9).

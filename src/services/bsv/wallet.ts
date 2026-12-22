@@ -479,11 +479,21 @@ async function sendInner(
   }
 
   const txid = tx.id("hex") as string;
-  let ef: string | undefined;
+  // Every stored payment carries Extended Format (DECISIONS broadcaster
+  // pre-flip gate 2): the BSV Broadcaster accepts nothing else, and a payment
+  // stored without it could only ever be re-sent to legacy ARC. Every input
+  // carries its source tx here, so this should never fail; if it does, refuse
+  // BEFORE anything is stored or sent (no grant consumed, nothing reserved).
+  let ef: string;
   try {
     ef = tx.toHexEF();
-  } catch {
-    ef = undefined; // every input carries its source tx, so this shouldn't happen
+  } catch (e) {
+    console.error("OpenCook: could not build Extended Format (nothing stored or sent)", e);
+    return {
+      status: "not_sent",
+      reason: "build_failed",
+      detail: "no Extended Format",
+    };
   }
   const changeSats = changeIndex === null ? 0 : (tx.outputs[changeIndex].satoshis ?? 0);
   const inputs = chosen.map((u) => ({ txid: u.tx_hash, vout: u.tx_pos }));

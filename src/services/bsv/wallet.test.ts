@@ -279,6 +279,35 @@ describe("sendPayment — ledger before broadcast, never rebuilt", () => {
     expect(ledger.all()).toHaveLength(0);
   });
 
+  it("no Extended Format → not_sent, nothing stored, nothing broadcast, commit never run", async () => {
+    addFunding(10_000);
+    const commit = vi.fn(() => ({ ok: true as const }));
+    const spy = vi.spyOn(Transaction.prototype, "toHexEF").mockImplementation(() => {
+      throw new Error("missing source tx");
+    });
+    try {
+      expect(await sendPayment(req({ commit }))).toMatchObject({
+        status: "not_sent",
+        reason: "build_failed",
+        detail: "no Extended Format",
+      });
+      expect(ledger.all()).toHaveLength(0);
+      expect(broadcastTx).not.toHaveBeenCalled();
+      expect(commit).not.toHaveBeenCalled(); // e.g. a free-boost grant is never consumed
+    } finally {
+      spy.mockRestore();
+    }
+  });
+
+  it("every stored payment carries EF that round-trips to the same txid", async () => {
+    addFunding(10_000);
+    broadcastTx.mockResolvedValueOnce(SUCCESS);
+    const r = await sendPayment(req());
+    const e = ledger.get((r as { txid: string }).txid);
+    expect(e?.ef).toBeTruthy();
+    expect(Transaction.fromHexEF(e?.ef as string).id("hex")).toBe(e?.txid);
+  });
+
   it("insufficient funds → not_sent, nothing broadcast", async () => {
     addFunding(600);
     expect(await sendPayment(req())).toMatchObject({ reason: "insufficient_funds" });
